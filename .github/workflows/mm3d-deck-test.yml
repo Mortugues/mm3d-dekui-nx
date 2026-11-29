@@ -1,7 +1,6 @@
 name: Dekui Linux / Steam Deck
+# Desktop DekUI builds. This fork targets the Switch (.nro), so run these by hand.
 on:
-  push:
-    branches: [main, develop]
   workflow_dispatch:
 concurrency:
   group: mm3d-deck-${{ github.ref }}

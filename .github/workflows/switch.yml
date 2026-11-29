@@ -1,0 +1,137 @@
+name: DekUI for Switch (.nro)
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: switch-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # NXVK (Mesa's NVK Vulkan driver for Switch homebrew) is built separately and cached
+  # per commit, as Dekopon's build expects. Bump NXVK_REF to move to a newer driver.
+  NXVK_REPO: https://github.com/PalindromicBreadLoaf/nxvk.git
+  NXVK_REF: a5841f80f80567a15a27653ded53a50d565d28c9
+  NXVK_CACHE_VERSION: v1
+
+jobs:
+  host-checks:
+    name: Host checks (setup + Qt stand-in)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Fetch header-only dependencies
+        run: git submodule update --init --depth 1 externals/fmt externals/boost externals/nihstro externals/vulkan-headers
+      - name: Run host checks
+        run: bash tools/switch/run_host_tests.sh "$RUNNER_TEMP/host-checks"
+
+  nxvk:
+    name: NXVK driver archives
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Restore cached NXVK build
+        id: cache
+        uses: actions/cache@v5
+        with:
+          path: nxvk-out
+          key: nxvk-${{ env.NXVK_REF }}-${{ env.NXVK_CACHE_VERSION }}
+      - name: Free disk space for the Mesa build
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+      - name: Build NXVK
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          git init -q nxvk
+          git -C nxvk remote add origin "$NXVK_REPO"
+          git -C nxvk fetch -q --depth 1 origin "$NXVK_REF"
+          git -C nxvk checkout -q FETCH_HEAD
+          # Builds the toolchain image (devkitA64 + Rust + LLVM) and then the driver archives.
+          make -C nxvk CONTAINER=docker driver
+      - name: Collect the archives Dekopon links
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p nxvk-out
+          cd nxvk
+          tar -cf ../nxvk-out/nxvk.tar switch/smoke/nvk_compat.c $(find switch/build/cross/src -name '*.a')
+          tar -tf ../nxvk-out/nxvk.tar | grep -c '\.a$'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nxvk-archives
+          path: nxvk-out/nxvk.tar
+          if-no-files-found: error
+          retention-days: 3
+
+  nro:
+    name: Build dekui.nro
+    needs: nxvk
+    runs-on: ubuntu-24.04
+    container:
+      image: devkitpro/devkita64:latest
+    steps:
+      - name: Install build tools and portlibs
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends git cmake ninja-build python3 ca-certificates
+          dkp-pacman -Syu --noconfirm --needed \
+            switch-freetype switch-libpng switch-bzip2 switch-zlib switch-curl \
+            switch-libjpeg-turbo switch-expat switch-ntfs-3g switch-lwext4
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+      - uses: actions/download-artifact@v8
+        with:
+          name: nxvk-archives
+          path: nxvk-out
+      - name: Place NXVK where Dekopon's CMake looks for it
+        run: |
+          mkdir -p externals/nxvk
+          tar -xf nxvk-out/nxvk.tar -C externals/nxvk
+      - name: Configure
+        run: |
+          cmake -S . -B build/switch -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DENABLE_MM3D_PRESENTATION=ON \
+            -DCITRA_WARNINGS_AS_ERRORS=OFF \
+            -DNXVK_ROOT="$PWD/externals/nxvk"
+      - name: Build
+        run: cmake --build build/switch --target citra_switch_nro --parallel "$(nproc)"
+      - name: Stage
+        run: |
+          mkdir -p artifacts
+          cp build/switch/src/citra_switch/dekui.nro artifacts/
+          cp docs/switch/INSTALL.md artifacts/INSTALL.md
+          sha256sum artifacts/dekui.nro | tee artifacts/dekui.nro.sha256
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dekui-switch-${{ github.sha }}
+          path: artifacts/
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [host-checks, nro]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dekui-switch-${{ github.sha }}
+          path: artifacts
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" artifacts/* --repo "$GITHUB_REPOSITORY" --title "DekUI for Switch $GITHUB_REF_NAME" --notes-file artifacts/INSTALL.md

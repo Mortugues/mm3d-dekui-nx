@@ -1,0 +1,82 @@
+# DekUI for Nintendo Switch
+
+DekUI's single-screen Majora's Mask 3D, running natively on a Switch with homebrew
+(Atmosphère). It is DekUI's mod merged into Dekopon, the Switch port of Azahar.
+
+> **Status: early port.** This build has not yet been tested on hardware by its authors.
+> Expect rough edges; please report what you find.
+
+## What you need
+
+- A Switch that runs homebrew (Atmosphère + the Homebrew Menu).
+- **Majora's Mask 3D, USA version 1.1**, as a **decrypted `.3ds` or `.cci`** dump of a game
+  card you own. This is the same requirement as desktop DekUI. Other regions, revisions,
+  CIA installs and compressed (`.z3ds`/`.zcci`) files are refused, because DekUI's
+  patches are written for that exact game code.
+- About 1.5 GB free on the SD card (game, DekUI's files, shader cache).
+
+## Install
+
+1. Copy `dekui.nro` to `sdmc:/switch/dekui/dekui.nro`.
+2. Copy your game to `sdmc:/switch/dekui/roms/` (any file name).
+3. Start the Homebrew Menu **through a game** (hold **R** while launching any game), not
+   from the Album. General homebrew advice: emulators need the full memory that mode gives.
+4. Open **DekUI** and pick Majora's Mask 3D.
+
+The first launch checks your game and builds DekUI's files from it. A progress screen
+shows while this runs (about a minute); later launches start immediately. Nothing from the
+game is uploaded or shipped: DekUI's files are rebuilt from your own copy and verified.
+
+DekUI keeps everything in `sdmc:/switch/dekui/`, separate from any Dekopon install.
+
+## Opening DekUI's settings
+
+- **Handheld:** tap the screen with **three fingers**. Tap with three fingers again to close.
+- **Docked or handheld:** press **+ and − together** for the quick menu, then choose
+  **DekUI Settings**.
+
+While the settings are open they take over the controls and the game receives no input:
+
+| Button | Action |
+|---|---|
+| D-pad / left stick | Move between items; left/right adjusts sliders |
+| A | Select, toggle, or start editing a value |
+| B | Back out of a drop-down, popup or edit; **at the top level, close the menu** |
+| L / R | Previous / next tab |
+| Right stick | Scroll |
+| + | Close the menu |
+
+Touch works too: **tap** to press a button, **hold** briefly then drag to move a slider,
+**swipe** to scroll.
+
+Whether the game pauses while the menu is open follows Dekopon's **Pause In Quick Menu**
+option (off by default, so HUD changes preview live; note the in-game clock keeps running).
+
+## Differences from desktop DekUI
+
+- Single-screen layout is enforced for Majora's Mask 3D; R3 layout cycling, screen swap and
+  the touch pointer are disabled while it runs. Other games keep your layout.
+- The game's touchscreen is not used (as on desktop).
+- Controller mapping and cheats are in Dekopon's quick menu; DekUI's "Configure controller"
+  button opens it.
+- Async GPU emulation is turned off for Majora's Mask 3D: DekUI reads game state while
+  drawing.
+- LSFG frame generation is not included; DekUI has its own 60 FPS interpolation.
+- Dekopon's in-app updater is disabled. Update by copying a new `dekui.nro`.
+
+## Performance
+
+The Switch's CPU is far slower than a PC. Start with **Graphics → Frame rate → Original**
+(the game's 30 FPS): DekUI's default, 60FPS CPU interpolation, can stutter even on some PCs.
+If that runs well, try **60FPS GPU interpolation**, which is lighter but hitches while
+shaders compile. Keep **Internal resolution** modest (2x–3x handheld). **Remember compiled
+shaders** reduces hitches over time.
+
+## Troubleshooting
+
+- **"Unsupported game"**: the dump isn't a clean decrypted USA v1.1. Re-dump the card.
+- **"The game file is encrypted"**: decrypt it first (desktop DekUI needs the same).
+- **Settings or layouts look wrong after an update**: your edited files are kept; delete
+  `sdmc:/switch/dekui/load/mods/0004000000125500/` to rebuild DekUI's game files on the next
+  launch (your saves are elsewhere and are not touched).
+- Logs are in `sdmc:/switch/dekui/log/`.

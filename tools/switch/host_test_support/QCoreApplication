@@ -1,0 +1,4 @@
+// Test-only stand-in: the translation test constructs a QCoreApplication.
+#pragma once
+#include "qt_compat.h"
+struct QCoreApplication { QCoreApplication(int&, char**) {} };
