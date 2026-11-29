@@ -105,6 +105,14 @@ else()
     set(DEFAULT_ENABLE_OPENGL ON)
 endif()
 
+# Nintendo Switch target detection.
+if (CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
+    set(DEKOPON ON)
+    set(DEKOPON_VERSION "3.0.0-RC1")
+    set(ARCHITECTURE "arm64")
+    message(STATUS "Building for Nintendo Switch")
+endif()
+
 # Track which options were explicitly set by the user (for libretro conflict detection)
 set(_LIBRETRO_INCOMPATIBLE_OPTIONS
     ENABLE_SDL2 ENABLE_QT ENABLE_WEB_SERVICE ENABLE_SCRIPTING ENABLE_GDBSTUB
@@ -141,10 +149,14 @@ CMAKE_DEPENDENT_OPTION(ENABLE_SOFTWARE_RENDERER "Enables the software renderer" 
 CMAKE_DEPENDENT_OPTION(ENABLE_OPENGL "Enables the OpenGL renderer" ${DEFAULT_ENABLE_OPENGL} "NOT APPLE" OFF)
 # NetBSD doesn't support Vulkan yet, remove this check when it does.
 CMAKE_DEPENDENT_OPTION(ENABLE_VULKAN "Enables the Vulkan renderer" ON "NOT (BSD MATCHES \"NetBSD\")" OFF)
+# Deko3D is only available on Switch
+option(ENABLE_DEKO3D "Enables the Deko3D renderer" OFF)
 
 option(ENABLE_DISCORD_RPC "Enables Discord Rich Presence" OFF)
 
 option(ENABLE_MICROPROFILE "Enables microprofile capabilities" OFF)
+
+option(ENABLE_ZONE_PROFILER "Enables the in-emulator zone profiler" OFF)
 
 option(ENABLE_SSE42 "Enable SSE4.2 optimizations on x86_64" ON)
 
@@ -201,6 +213,53 @@ if(ENABLE_LIBRETRO)
     endforeach()
 endif()
 
+# Resolve options for the Nintendo Switch build.
+if (DEKOPON)
+    set(ENABLE_QT OFF CACHE BOOL "Disabled for Switch" FORCE)
+    set(ENABLE_QT_TRANSLATION OFF CACHE BOOL "Disabled for Switch" FORCE)
+    set(ENABLE_QT_UPDATE_CHECKER OFF CACHE BOOL "Disabled for Switch" FORCE)
+    set(ENABLE_ROOM OFF CACHE BOOL "Disabled for Switch" FORCE)
+    set(ENABLE_ROOM_STANDALONE OFF CACHE BOOL "Disabled for Switch" FORCE)
+    set(ENABLE_WEB_SERVICE OFF CACHE BOOL "Disabled for Switch" FORCE)
+    set(ENABLE_SCRIPTING OFF CACHE BOOL "Disabled for Switch" FORCE)
+    set(ENABLE_GDBSTUB OFF CACHE BOOL "Disabled for Switch" FORCE)
+    set(ENABLE_TESTS OFF CACHE BOOL "Disabled for Switch" FORCE)
+
+    # Native libnx ports of all of these are provided.
+    set(ENABLE_CUBEB OFF CACHE BOOL "Disabled for Switch" FORCE)
+    set(ENABLE_OPENAL OFF CACHE BOOL "Disabled for Switch" FORCE)
+    set(ENABLE_LIBUSB OFF CACHE BOOL "Disabled for Switch" FORCE)
+    set(ENABLE_DISCORD_RPC OFF CACHE BOOL "Disabled for Switch" FORCE)
+
+    # TODO: Replace with libnx
+    set(ENABLE_SDL2 OFF CACHE BOOL "Disabled for Switch" FORCE)
+
+    # x86_64-only optimisation flag.
+    set(ENABLE_SSE42 OFF CACHE BOOL "Disabled for Switch" FORCE)
+
+    set(ENABLE_LTO ON CACHE BOOL "Enabled for Switch")
+
+    set(ENABLE_SOFTWARE_RENDERER ON CACHE BOOL "Kept for accuracy checks" FORCE)
+
+    if (ENABLE_DEKO3D)
+        set(ENABLE_VULKAN OFF CACHE BOOL "Superseded by Deko3D" FORCE)
+        set(ENABLE_OPENGL OFF CACHE BOOL "Superseded by Deko3D" FORCE)
+    else()
+        set(ENABLE_VULKAN ON CACHE BOOL "Vulkan via NXVK" FORCE)
+        if (ENABLE_VULKAN)
+            set(ENABLE_OPENGL OFF CACHE BOOL "switch-mesa GLES conflicts with NXVK" FORCE)
+        else()
+            set(ENABLE_OPENGL ON CACHE BOOL "CURRENTLY BROKEN PLEASE DONT USE" FORCE)
+        endif()
+    endif()
+
+    # Source-level platform define for #ifdef __SWITCH__
+    add_definitions(-D__SWITCH__)
+endif()
+
+# Frame generation borrows Lossless Scaling's interpolation chain.
+CMAKE_DEPENDENT_OPTION(ENABLE_LSFG "Enables LSFG frame generation" ON "DEKOPON AND ENABLE_VULKAN" OFF)
+
 # Pass the following values to C++ land
 if (ENABLE_QT)
     add_definitions(-DENABLE_QT)
@@ -213,6 +272,13 @@ if (ENABLE_ROOM)
 endif()
 if (ENABLE_SDL2)
     add_definitions(-DENABLE_SDL2)
+endif()
+if (ENABLE_LSFG)
+    add_definitions(-DENABLE_LSFG)
+endif()
+if (ENABLE_ZONE_PROFILER)
+    message(STATUS "Zone profiler enabled")
+    add_definitions(-DDEKOPON_PROFILING)
 endif()
 
 if(ENABLE_SSE42 AND (CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64"))
@@ -303,6 +369,9 @@ function(check_submodules_present)
     string(REGEX MATCHALL "path *= *[^ \t\r\n]*" gitmodules ${gitmodules})
     foreach(module ${gitmodules})
         string(REGEX REPLACE "path *= *" "" module ${module})
+        if (module STREQUAL "externals/nxvk")
+            continue()
+        endif()
         if (NOT EXISTS "${PROJECT_SOURCE_DIR}/${module}/.git")
             message(SEND_ERROR "Git submodule ${module} not found.\n"
                     "Please run: git submodule update --init --recursive")

@@ -60,6 +60,8 @@ static bool VerifyBufferState(Kernel::Process& process, VAddr buffer_ptr, u32 si
 }
 
 void RO::Initialize(Kernel::HLERequestContext& ctx) {
+    Core::System::ScopedDeferredCacheInvalidation defer_invalidation{system};
+
     IPC::RequestParser rp(ctx);
     VAddr crs_buffer_ptr = rp.Pop<u32>();
     u32 crs_size = rp.Pop<u32>();
@@ -167,6 +169,8 @@ void RO::UnloadCRR(Kernel::HLERequestContext& ctx) {
 }
 
 void RO::LoadCRO(Kernel::HLERequestContext& ctx, bool link_on_load_bug_fix) {
+    Core::System::ScopedDeferredCacheInvalidation defer_invalidation{system};
+
     IPC::RequestParser rp(ctx);
     VAddr cro_buffer_ptr = rp.Pop<u32>();
     VAddr cro_address = rp.Pop<u32>();
@@ -327,13 +331,19 @@ void RO::LoadCRO(Kernel::HLERequestContext& ctx, bool link_on_load_bug_fix) {
 
     system.InvalidateCacheRange(cro_address, cro_size);
 
-    LOG_INFO(Service_LDR, "CRO \"{}\" loaded at 0x{:08X}, fixed_end=0x{:08X}", cro.ModuleName(),
+    const std::string module_name = cro.ModuleName();
+    LOG_INFO(Service_LDR, "CRO \"{}\" loaded at 0x{:08X}, fixed_end=0x{:08X}", module_name,
              cro_address, cro_address + fix_size);
+    if (module_name == "MovieLib") {
+        system.SetMoviePlaybackState(Core::System::MoviePlaybackSource::Cro, true);
+    }
 
     rb.Push(ResultSuccess, fix_size);
 }
 
 void RO::UnloadCRO(Kernel::HLERequestContext& ctx) {
+    Core::System::ScopedDeferredCacheInvalidation defer_invalidation{system};
+
     IPC::RequestParser rp(ctx);
     VAddr cro_address = rp.Pop<u32>();
     u32 zero = rp.Pop<u32>();
@@ -366,7 +376,8 @@ void RO::UnloadCRO(Kernel::HLERequestContext& ctx) {
         return;
     }
 
-    LOG_INFO(Service_LDR, "Unloading CRO \"{}\"", cro.ModuleName());
+    const std::string module_name = cro.ModuleName();
+    LOG_INFO(Service_LDR, "Unloading CRO \"{}\"", module_name);
 
     u32 fixed_size = cro.GetFixedSize();
 
@@ -399,11 +410,16 @@ void RO::UnloadCRO(Kernel::HLERequestContext& ctx) {
     }
 
     system.InvalidateCacheRange(cro_address, fixed_size);
+    if (module_name == "MovieLib") {
+        system.SetMoviePlaybackState(Core::System::MoviePlaybackSource::Cro, false);
+    }
 
     rb.Push(result);
 }
 
 void RO::LinkCRO(Kernel::HLERequestContext& ctx) {
+    Core::System::ScopedDeferredCacheInvalidation defer_invalidation{system};
+
     IPC::RequestParser rp(ctx);
     VAddr cro_address = rp.Pop<u32>();
     auto process = rp.PopObject<Kernel::Process>();
@@ -444,6 +460,8 @@ void RO::LinkCRO(Kernel::HLERequestContext& ctx) {
 }
 
 void RO::UnlinkCRO(Kernel::HLERequestContext& ctx) {
+    Core::System::ScopedDeferredCacheInvalidation defer_invalidation{system};
+
     IPC::RequestParser rp(ctx);
     VAddr cro_address = rp.Pop<u32>();
     auto process = rp.PopObject<Kernel::Process>();
@@ -484,6 +502,8 @@ void RO::UnlinkCRO(Kernel::HLERequestContext& ctx) {
 }
 
 void RO::Shutdown(Kernel::HLERequestContext& ctx) {
+    Core::System::ScopedDeferredCacheInvalidation defer_invalidation{system};
+
     IPC::RequestParser rp(ctx);
     VAddr crs_buffer_ptr = rp.Pop<u32>();
     auto process = rp.PopObject<Kernel::Process>();

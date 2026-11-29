@@ -161,7 +161,11 @@ vk::ImageSubresourceRange MakeSubresourceRange(vk::ImageAspectFlags aspect, u32 
     };
 }
 
+#ifdef __SWITCH__
+constexpr u64 UPLOAD_BUFFER_SIZE = 96_MiB;
+#else
 constexpr u64 UPLOAD_BUFFER_SIZE = 512_MiB;
+#endif
 constexpr u64 DOWNLOAD_BUFFER_SIZE = 16_MiB;
 
 } // Anonymous namespace
@@ -985,6 +989,11 @@ void Surface::UploadCustom(const VideoCore::Material* material, u32 level) {
 
     const auto upload = [&](Type type, VideoCore::CustomTexture* texture) {
         const u32 custom_size = static_cast<u32>(texture->data.size());
+        if (custom_size > runtime.upload_buffer.GetSize()) {
+            LOG_ERROR(Render_Vulkan, "Custom texture {}x{} needs {} KiB, upload buffer holds {} KiB",
+                      width, height, custom_size / 1024, runtime.upload_buffer.GetSize() / 1024);
+            return;
+        }
         const RecordParams params = {
             .aspect = vk::ImageAspectFlagBits::eColor,
             .pipeline_flags = PipelineStageFlags(),
@@ -1574,7 +1583,6 @@ Sampler::Sampler(TextureRuntime& runtime, const VideoCore::SamplerParams& params
     using TextureConfig = VideoCore::SamplerParams::TextureConfig;
 
     const Instance& instance = runtime.GetInstance();
-    const vk::PhysicalDeviceProperties properties = instance.GetPhysicalDevice().getProperties();
     const bool use_border_color =
         instance.IsCustomBorderColorSupported() && (params.wrap_s == TextureConfig::ClampToBorder ||
                                                     params.wrap_t == TextureConfig::ClampToBorder);
@@ -1592,6 +1600,10 @@ Sampler::Sampler(TextureRuntime& runtime, const VideoCore::SamplerParams& params
     const vk::SamplerAddressMode wrap_v = PicaToVK::WrapMode(params.wrap_t);
     const float lod_min = static_cast<float>(params.lod_min);
     const float lod_max = static_cast<float>(params.lod_max);
+    const float anisotropy = instance.IsAnisotropicFilteringSupported()
+                                 ? std::min(static_cast<float>(params.anisotropy),
+                                            instance.MaxSamplerAnisotropy())
+                                 : 1.0f;
 
     // Do not apply anisotropic filtering if nearest filtering is used at all, as drivers
     // are only recommended (not enforced) to follow the mag/min filter in such cases.
@@ -1609,8 +1621,8 @@ Sampler::Sampler(TextureRuntime& runtime, const VideoCore::SamplerParams& params
         .addressModeU = wrap_u,
         .addressModeV = wrap_v,
         .mipLodBias = 0,
-        .anisotropyEnable = use_anisotropy,
-        .maxAnisotropy = use_anisotropy ? properties.limits.maxSamplerAnisotropy : 1.0f,
+        .anisotropyEnable = use_anisotropy && anisotropy > 1.0f,
+        .maxAnisotropy = anisotropy,
         .compareEnable = false,
         .compareOp = vk::CompareOp::eAlways,
         .minLod = lod_min,

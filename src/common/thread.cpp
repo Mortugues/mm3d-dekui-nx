@@ -7,6 +7,7 @@
 #include "common/error.h"
 #include "common/logging/log.h"
 #include "common/thread.h"
+#include "common/zone_profiler.h"
 #ifdef __APPLE__
 #include <mach/mach.h>
 #elif defined(_WIN32)
@@ -58,6 +59,36 @@ void SetCurrentThreadPriority(ThreadPriority new_priority) {
     SetThreadPriority(handle, windows_priority);
 }
 
+#elif defined(__SWITCH__)
+
+extern "C" unsigned svcSetThreadPriority(unsigned handle, unsigned priority);
+constexpr unsigned CurThreadHandle = 0xFFFF8000;
+
+void SetCurrentThreadPriority(ThreadPriority new_priority) {
+    unsigned priority;
+    switch (new_priority) {
+    case ThreadPriority::Low:
+        priority = 51;
+        break;
+    case ThreadPriority::Normal:
+        priority = 44;
+        break;
+    case ThreadPriority::High:
+        priority = 40;
+        break;
+    case ThreadPriority::VeryHigh:
+        priority = 36;
+        break;
+    case ThreadPriority::Critical:
+        priority = 32;
+        break;
+    default:
+        priority = 44;
+        break;
+    }
+    svcSetThreadPriority(CurThreadHandle, priority);
+}
+
 #else
 
 void SetCurrentThreadPriority(ThreadPriority new_priority) {
@@ -84,6 +115,7 @@ void SetCurrentThreadPriority(ThreadPriority new_priority) {
 
 // Sets the debugger-visible name of the current thread.
 void SetCurrentThreadName(const char* name) {
+    Profiling::SetThreadLabel(name);
     SetThreadDescription(GetCurrentThread(), UTF8ToUTF16W(name).data());
 }
 
@@ -92,6 +124,7 @@ void SetCurrentThreadName(const char* name) {
 // MinGW with the POSIX threading model does not support pthread_setname_np
 #if !defined(_WIN32) || defined(_MSC_VER)
 void SetCurrentThreadName(const char* name) {
+    Profiling::SetThreadLabel(name);
 #ifdef __APPLE__
     pthread_setname_np(name);
 #elif defined(__Bitrig__) || defined(__DragonFly__) || defined(__FreeBSD__) || defined(__OpenBSD__)
@@ -106,6 +139,9 @@ void SetCurrentThreadName(const char* name) {
         errno = e;
         LOG_ERROR(Common, "Failed to set thread name to '{}': {}", truncated, GetLastErrorMsg());
     }
+#elif defined(__SWITCH__)
+    // Not possible and unnecessary on Switch
+    (void)name;
 #else
     pthread_setname_np(pthread_self(), name);
 #endif

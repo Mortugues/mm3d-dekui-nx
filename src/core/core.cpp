@@ -2,6 +2,8 @@
 // Licensed under GPLv2 or any later version
 // Refer to the license.txt file included.
 
+#include <algorithm>
+#include <chrono>
 #include <stdexcept>
 #include <utility>
 #ifdef ENABLE_MM3D_PRESENTATION
@@ -16,8 +18,10 @@
 #include "audio_core/lle/lle.h"
 #include "common/arch.h"
 #include "common/logging/log.h"
+#include "common/microprofile.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
+#include "common/zone_profiler.h"
 #include "core/arm/arm_interface.h"
 #include "core/arm/exclusive_monitor.h"
 #include "core/hle/service/cam/cam.h"
@@ -26,7 +30,9 @@
 #if CITRA_ARCH(x86_64) || CITRA_ARCH(arm64)
 #include "core/arm/dynarmic/arm_dynarmic.h"
 #endif
+#ifndef __SWITCH__
 #include "core/arm/dyncom/arm_dyncom.h"
+#endif
 #include "core/cheats/cheats.h"
 #include "core/core.h"
 #include "core/core_timing.h"
@@ -87,12 +93,16 @@ System::System() : movie{*this}, cheat_engine{*this} {}
 
 System::~System() = default;
 
+MICROPROFILE_DEFINE(Core_RunLoop, "Core", "Run loop", MP_RGB(120, 120, 120));
+
 System::ResultStatus System::RunLoop(bool tight_loop) {
     status = ResultStatus::Success;
 
     if (!IsPoweredOn()) {
         return ResultStatus::ErrorNotInitialized;
     }
+
+    MICROPROFILE_SCOPE(Core_RunLoop);
 
 #ifdef ENABLE_GDBSTUB
     if (GDBStub::IsServerEnabled()) {
@@ -173,13 +183,16 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
         save_state_request_status = SaveStateStatus::NONE;
         LOG_INFO(Core, "Begin load of slot {}", slot);
         try {
+            gpu->WaitIdle();
             System::LoadState(slot);
             LOG_INFO(Core, "Load completed");
         } catch (const std::exception& e) {
             LOG_ERROR(Core, "Error loading: {}", e.what());
             status_details = e.what();
+            PostSaveStateEvent(true, slot, false, e.what());
             return ResultStatus::ErrorSavestate;
         }
+        PostSaveStateEvent(true, slot, true, {});
         frame_limiter.WaitOnce();
         return ResultStatus::Success;
     } else if (save_state_request_status == SaveStateStatus::SAVING && kernel.get() &&
@@ -188,21 +201,26 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
         const u32 slot = save_state_slot;
         LOG_INFO(Core, "Begin save to slot {}", slot);
         try {
+            gpu->WaitIdle();
             System::SaveState(slot);
             LOG_INFO(Core, "Save completed");
         } catch (const std::exception& e) {
             LOG_ERROR(Core, "Error saving: {}", e.what());
             status_details = e.what();
+            PostSaveStateEvent(false, slot, false, e.what());
             return ResultStatus::ErrorSavestate;
         }
+        PostSaveStateEvent(false, slot, true, {});
         frame_limiter.WaitOnce();
         return ResultStatus::Success;
     } else if (save_state_request_status != SaveStateStatus::NONE &&
                (std::chrono::steady_clock::now() - save_state_request_time) >
                    std::chrono::seconds(5)) {
+        const bool was_loading = save_state_request_status == SaveStateStatus::LOADING;
         save_state_request_status = SaveStateStatus::NONE;
         LOG_ERROR(Core, "Cannot perform save state operation due to pending async operations");
         status_details = "Cannot perform save state operation due to pending async operations";
+        PostSaveStateEvent(was_loading, save_state_slot, false, "Timed out waiting for the guest");
         return ResultStatus::ErrorSavestate;
     }
 
@@ -304,6 +322,23 @@ bool System::SendSignal(System::Signal signal, u32 param) {
     current_signal = signal;
     signal_param = param;
     return true;
+}
+
+void System::PostSaveStateEvent(bool loading, u32 slot, bool success, std::string message) {
+    std::scoped_lock lock{save_state_event_mutex};
+    save_state_event = SaveStateEvent{loading, slot, success, std::move(message)};
+    save_state_event_pending.store(true, std::memory_order_release);
+}
+
+std::optional<System::SaveStateEvent> System::TakeSaveStateEvent() {
+    if (!save_state_event_pending.load(std::memory_order_acquire)) {
+        return std::nullopt;
+    }
+    std::scoped_lock lock{save_state_event_mutex};
+    std::optional<SaveStateEvent> event = std::move(save_state_event);
+    save_state_event.reset();
+    save_state_event_pending.store(false, std::memory_order_release);
+    return event;
 }
 
 System::ResultStatus System::SingleStep() {
@@ -478,6 +513,9 @@ System::ResultStatus System::Load(Frontend::EmuWindow& emu_window, const std::st
             return ResultStatus::ErrorLoader;
         }
     }
+    // Designate the application's page table as the fastmem arena before SetCurrentProcess creates
+    // its JIT, so the JIT is built with config.fastmem_pointer set.
+    memory->EnableFastmem(*process->vm_manager.page_table);
     kernel->SetCurrentProcess(process);
     title_id = 0;
     if (app_loader->ReadProgramId(title_id) != Loader::ResultStatus::Success) {
@@ -489,7 +527,9 @@ System::ResultStatus System::Load(Frontend::EmuWindow& emu_window, const std::st
     cheat_engine.Connect(process->process_id);
 
     perf_stats = std::make_unique<PerfStats>(title_id);
+    perf_log_state = PerfLogState{};
 
+    custom_tex_manager->SetTitleId(title_id);
     if (Settings::values.dump_textures) {
         custom_tex_manager->PrepareDumping(title_id);
     }
@@ -513,9 +553,83 @@ void System::PrepareReschedule() {
     curr_core_reschedule_pending = true;
 }
 
+void System::FlushDeferredCacheInvalidations() {
+    if (deferred_invalidations.empty()) {
+        return;
+    }
+
+    std::sort(deferred_invalidations.begin(), deferred_invalidations.end());
+
+    // Relocations land a word at a time within a handful of segments, so merging across small gaps
+    // collapses tens of thousands of ranges into a few.
+    constexpr u32 MERGE_SLACK = 4096;
+    auto range = deferred_invalidations.front();
+    const auto invalidate = [this](std::pair<u32, u32> r) {
+        for (const auto& cpu : cpu_cores) {
+            cpu->InvalidateCacheRange(r.first, r.second - r.first);
+        }
+    };
+
+    for (const auto& next : deferred_invalidations) {
+        if (next.first > range.second + MERGE_SLACK) {
+            invalidate(range);
+            range = next;
+            continue;
+        }
+        range.second = std::max(range.second, next.second);
+    }
+    invalidate(range);
+
+    deferred_invalidations.clear();
+}
+
 PerfStats::Results System::GetAndResetPerfStats() {
-    return (perf_stats && timing) ? perf_stats->GetAndResetStats(timing->GetGlobalTimeUs())
-                                  : PerfStats::Results{};
+    if (!perf_stats || !timing) {
+        return PerfStats::Results{};
+    }
+    const auto results = perf_stats->GetAndResetStats(timing->GetGlobalTimeUs());
+    LogPerfStats(results);
+    return results;
+}
+
+void System::LogPerfStats(const PerfStats::Results& results) {
+    static constexpr auto PERF_LOG_INTERVAL = std::chrono::seconds{10};
+
+    auto& state = perf_log_state;
+    const auto now = std::chrono::steady_clock::now();
+    if (state.last_log.time_since_epoch().count() == 0) {
+        state = PerfLogState{.last_log = now};
+        return;
+    }
+
+    // Each call covers only the window since the previous one, so the samples are folded together.
+    state.min_game_fps = std::min(state.min_game_fps, results.game_fps);
+    state.min_emulation_speed = std::min(state.min_emulation_speed, results.emulation_speed);
+    state.max_frametime = std::max(state.max_frametime, results.time_vblank_interval);
+    ++state.samples;
+
+    if (now - state.last_log < PERF_LOG_INTERVAL) {
+        return;
+    }
+
+    static constexpr double MS = 1000.0;
+    LOG_INFO(Core,
+             "Perf: {:.1f} fps (min {:.1f}), speed {:.0f}% (min {:.0f}%), frame {:.1f} ms "
+             "(max {:.1f}) [svc {:.1f}, ipc {:.1f}, gpu {:.1f}, swap {:.1f}, other {:.1f}]",
+             results.game_fps, state.min_game_fps, results.emulation_speed * 100.0,
+             state.min_emulation_speed * 100.0, results.time_vblank_interval * MS,
+             state.max_frametime * MS, results.time_hle_svc * MS, results.time_hle_ipc * MS,
+             results.time_gpu * MS, results.time_swap * MS, results.time_remaining * MS);
+
+    if constexpr (Common::Profiling::Enabled) {
+        const std::string profile = Common::Profiling::Consume();
+        if (!profile.empty()) {
+            const Common::Log::ScopedUnfiltered unfiltered;
+            LOG_INFO(Core, "{}", profile);
+        }
+    }
+
+    state = PerfLogState{.last_log = now};
 }
 
 PerfStats::Results System::GetLastPerfStats() {
@@ -561,6 +675,15 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
 
     exclusive_monitor = MakeExclusiveMonitor(*memory, num_cores);
     cpu_cores.reserve(num_cores);
+#ifdef __SWITCH__
+    if (!Settings::values.use_cpu_jit) {
+        LOG_WARNING(Core, "CPU JIT cannot be disabled on Switch");
+    }
+    for (u32 i = 0; i < num_cores; ++i) {
+        cpu_cores.push_back(std::make_shared<ARM_Dynarmic>(
+            *this, *memory, i, timing->GetTimer(i), *exclusive_monitor));
+    }
+#else
     if (Settings::values.use_cpu_jit) {
 #if CITRA_ARCH(x86_64) || CITRA_ARCH(arm64)
         for (u32 i = 0; i < num_cores; ++i) {
@@ -580,6 +703,7 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
                 std::make_shared<ARM_DynCom>(*this, *memory, USER32MODE, i, timing->GetTimer(i)));
         }
     }
+#endif
     running_core = cpu_cores[0].get();
 
     kernel->SetCPUs(cpu_cores);
@@ -622,9 +746,10 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
 
     auto gsp = service_manager->GetService<Service::GSP::GSP_GPU>("gsp::Gpu");
     gpu = std::make_unique<VideoCore::GPU>(*this, emu_window, secondary_window);
-    gpu->SetInterruptHandler([gsp](Service::GSP::InterruptId interrupt_id, u64 wait_delay_ns) {
-        gsp->SignalInterrupt(interrupt_id, wait_delay_ns);
-    });
+    gpu->SetInterruptHandler(
+        [gsp](Service::GSP::InterruptId interrupt_id, u64 wait_delay_ns, u64 elapsed_ns) {
+            gsp->SignalInterrupt(interrupt_id, wait_delay_ns, elapsed_ns);
+        });
 
     auto plg_ldr = Service::PLGLDR::GetService(*this);
     if (plg_ldr) {
@@ -966,9 +1091,10 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
         // Re-register gpu callback, because gsp service changed after service_manager got
         // serialized
         auto gsp = service_manager->GetService<Service::GSP::GSP_GPU>("gsp::Gpu");
-        gpu->SetInterruptHandler([gsp](Service::GSP::InterruptId interrupt_id, u64 wait_delay_ns) {
-            gsp->SignalInterrupt(interrupt_id, wait_delay_ns);
-        });
+        gpu->SetInterruptHandler(
+            [gsp](Service::GSP::InterruptId interrupt_id, u64 wait_delay_ns, u64 elapsed_ns) {
+                gsp->SignalInterrupt(interrupt_id, wait_delay_ns, elapsed_ns);
+            });
 
         // Apply per program settings and switch the shader cache to the title running when the
         // savestate was created.

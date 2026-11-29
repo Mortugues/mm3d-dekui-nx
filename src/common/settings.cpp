@@ -9,6 +9,7 @@
 #include "common/android_utils.h"
 #endif
 #include "common/file_util.h"
+#include "common/logging/log.h"
 #include "common/settings.h"
 
 namespace Settings {
@@ -36,6 +37,8 @@ std::string_view GetGraphicsAPIName(GraphicsAPI api) {
         return "OpenGL";
     case GraphicsAPI::Vulkan:
         return "Vulkan";
+    case GraphicsAPI::Deko3D:
+        return "Deko3D";
     default:
         return "Invalid";
     }
@@ -81,20 +84,28 @@ bool is_temporary_frame_limit;
 double temporary_frame_limit;
 
 void LogSettings() {
+    const Common::Log::ScopedUnfiltered unfiltered;
+
     const auto log_setting = [](std::string_view name, const auto& value) {
         LOG_INFO(Config, "{}: {}", name, value);
     };
 
     LOG_INFO(Config, "Azahar Configuration:");
     log_setting("Core_UseCpuJit", values.use_cpu_jit.GetValue());
+    log_setting("Core_Fastmem", values.fastmem.GetValue());
     log_setting("Core_CPUClockPercentage", values.cpu_clock_percentage.GetValue());
     log_setting("Controller_UseArticController", values.use_artic_base_controller.GetValue());
     log_setting("Renderer_UseGLES", values.use_gles.GetValue());
     log_setting("Renderer_GraphicsAPI", GetGraphicsAPIName(values.graphics_api.GetValue()));
+    log_setting("Renderer_AsyncGPU", values.async_gpu_emulation.GetValue());
+    log_setting("Renderer_StrictGPUSync", values.strict_gpu_sync.GetValue());
     log_setting("Renderer_AsyncShaders", values.async_shader_compilation.GetValue());
     log_setting("Renderer_AsyncPresentation", values.async_presentation.GetValue());
     log_setting("Renderer_SpirvShaderGen", values.spirv_shader_gen.GetValue());
     log_setting("Renderer_DisableSpirvOptimizer", values.disable_spirv_optimizer.GetValue());
+    log_setting("Renderer_SkipSlowDraw", values.skip_slow_draw.GetValue());
+    log_setting("Renderer_SkipTextureCopy", values.skip_texture_copy.GetValue());
+    log_setting("Renderer_SkipCPUWrite", values.skip_cpu_write.GetValue());
     log_setting("Renderer_Debug", values.renderer_debug.GetValue());
     log_setting("Renderer_PicaDebugging", values.pica_debugging.GetValue());
     log_setting("Renderer_UseHwShader", values.use_hw_shader.GetValue());
@@ -105,11 +116,22 @@ void LogSettings() {
     log_setting("Renderer_FrameLimit", values.frame_limit.GetValue());
     log_setting("Renderer_VSyncNew", values.use_vsync.GetValue());
     log_setting("Renderer_SkipDuplicateFrames", values.use_skip_duplicate_frames.GetValue());
+    log_setting("Renderer_FrameGeneration", values.use_frame_generation.GetValue());
+    log_setting("Renderer_FrameGenerationPerformanceMode",
+                values.frame_generation_performance_mode.GetValue());
+    log_setting("Renderer_FrameGenerationFlowScale",
+                values.frame_generation_flow_scale.GetValue());
+    log_setting("Renderer_FrameGenerationMultiplier",
+                values.frame_generation_multiplier.GetValue());
+    log_setting("Renderer_FrameGenerationHighRefresh",
+                values.frame_generation_high_refresh.GetValue());
     log_setting("Renderer_PostProcessingShader", values.pp_shader_name.GetValue());
     log_setting("Renderer_FilterMode", values.filter_mode.GetValue());
     log_setting("Renderer_TextureFilter", GetTextureFilterName(values.texture_filter.GetValue()));
     log_setting("Renderer_TextureSampling",
                 GetTextureSamplingName(values.texture_sampling.GetValue()));
+    log_setting("Renderer_AnisotropicFiltering",
+                AnisotropyLevel(values.anisotropic_filtering.GetValue()));
     log_setting("Renderer_DelayGameRenderThreadUs", values.delay_game_render_thread_us.GetValue());
     log_setting("Renderer_Simulate3DSGPUTimings", values.simulate_3ds_gpu_timings.GetValue());
     log_setting("Renderer_DisableRightEyeRender", values.disable_right_eye_render.GetValue());
@@ -127,9 +149,13 @@ void LogSettings() {
     log_setting("Layout_SecondaryDisplayLayout", values.secondary_display_layout.GetValue());
     log_setting("Layout_SwapScreen", values.swap_screen.GetValue());
     log_setting("Layout_UprightScreen", values.upright_screen.GetValue());
+    log_setting("Layout_UprightScreenFlipped", values.upright_screen_flipped.GetValue());
     log_setting("Layout_ScreenGap", values.screen_gap.GetValue());
     log_setting("Layout_LargeScreenProportion", values.large_screen_proportion.GetValue());
     log_setting("Layout_SmallScreenPosition", values.small_screen_position.GetValue());
+    log_setting("Layout_OverlayScreenPosition", values.overlay_screen_position.GetValue());
+    log_setting("Layout_OverlayScreenSize", values.overlay_screen_size.GetValue());
+    log_setting("Layout_OverlayScreenOpacity", values.overlay_screen_opacity.GetValue());
     // log_setting("Layout_LayoutsToCycle",values.layouts_to_cycle.GetValue());
     log_setting("Utility_DumpTextures", values.dump_textures.GetValue());
     log_setting("Utility_CustomTextures", values.custom_textures.GetValue());
@@ -210,6 +236,8 @@ void RestoreGlobalState(bool is_powered_on) {
     values.graphics_api.SetGlobal(true);
     values.physical_device.SetGlobal(true);
     values.spirv_shader_gen.SetGlobal(true);
+    values.async_gpu_emulation.SetGlobal(true);
+    values.strict_gpu_sync.SetGlobal(true);
     values.async_shader_compilation.SetGlobal(true);
     values.async_presentation.SetGlobal(true);
     values.use_hw_shader.SetGlobal(true);
@@ -217,11 +245,17 @@ void RestoreGlobalState(bool is_powered_on) {
     values.shaders_accurate_mul.SetGlobal(true);
     values.use_vsync.SetGlobal(true);
     values.use_skip_duplicate_frames.SetGlobal(true);
+    values.use_frame_generation.SetGlobal(true);
+    values.frame_generation_performance_mode.SetGlobal(true);
+    values.frame_generation_flow_scale.SetGlobal(true);
+    values.frame_generation_multiplier.SetGlobal(true);
+    values.frame_generation_high_refresh.SetGlobal(true);
     values.resolution_factor.SetGlobal(true);
     values.use_integer_scaling.SetGlobal(true);
     values.frame_limit.SetGlobal(true);
     values.texture_filter.SetGlobal(true);
     values.texture_sampling.SetGlobal(true);
+    values.anisotropic_filtering.SetGlobal(true);
     values.delay_game_render_thread_us.SetGlobal(true);
     values.simulate_3ds_gpu_timings.SetGlobal(true);
     values.layout_option.SetGlobal(true);
@@ -230,6 +264,7 @@ void RestoreGlobalState(bool is_powered_on) {
     values.layouts_to_cycle.SetGlobal(true);
     values.swap_screen.SetGlobal(true);
     values.upright_screen.SetGlobal(true);
+    values.upright_screen_flipped.SetGlobal(true);
     values.large_screen_proportion.SetGlobal(true);
     values.screen_gap.SetGlobal(true);
     values.small_screen_position.SetGlobal(true);

@@ -6,6 +6,7 @@
 #include "video_core/shader/generator/hybrid_fs_config.h"
 
 #include <bitset>
+#include <chrono>
 
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
@@ -142,7 +143,15 @@ private:
     /// Returns the transferable shader dir
     std::string GetTransferableDir() const;
 
+    /// Blocks until pipeline has finished compiling, accounting for the time lost.
+    void WaitPipelineBuilt(GraphicsPipeline& pipeline);
+
+    void WaitForCompileWorkers();
+
 private:
+    static constexpr auto STALL_REPORT_INTERVAL = std::chrono::seconds{1};
+    static constexpr auto MIN_REPORTED_STALL = std::chrono::milliseconds{100};
+
     const Instance& instance;
     Scheduler& scheduler;
     RenderManager& renderpass_cache;
@@ -152,6 +161,7 @@ private:
     vk::UniquePipelineCache driver_pipeline_cache;
     vk::UniquePipelineLayout pipeline_layout;
     std::size_t num_worker_threads;
+    const bool async_shader_compilation;
     Common::ThreadWorker pipeline_workers;
     Common::ThreadWorker shader_workers;
     PipelineInfo current_info{};
@@ -159,6 +169,10 @@ private:
     std::array<DescriptorHeap, NumDescriptorHeaps> descriptor_heaps;
     std::array<vk::DescriptorSet, NumRasterizerSets> bound_descriptor_sets{};
     std::array<u32, NumDynamicOffsets> offsets{};
+
+    std::chrono::steady_clock::duration compile_stall{};
+    std::chrono::steady_clock::time_point last_stall_report{std::chrono::steady_clock::now()};
+    u32 compile_stall_count{};
 
     std::array<u64, MAX_SHADER_STAGES> shader_hashes;
     std::array<Shader*, MAX_SHADER_STAGES> current_shaders;

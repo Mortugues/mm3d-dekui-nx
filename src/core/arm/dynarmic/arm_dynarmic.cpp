@@ -89,7 +89,11 @@
 #include <dynarmic/interface/A32/a32.h>
 #include <dynarmic/interface/optimization_flags.h>
 #include "common/assert.h"
+#include "common/logging/log.h"
 #include "common/microprofile.h"
+#ifdef __SWITCH__
+#include "common/horizon_meminfo.h"
+#endif
 #include "core/arm/dynarmic/arm_dynarmic.h"
 #include "core/arm/dynarmic/arm_dynarmic_cp15.h"
 #include "core/arm/dynarmic/arm_exclusive_monitor.h"
@@ -1890,11 +1894,14 @@ void ARM_Dynarmic::ClearInstructionCache() {
 }
 
 void ARM_Dynarmic::InvalidateCacheRange(u32 start_address, std::size_t length) {
-    jit->InvalidateCacheRange(start_address, length);
+    for (const auto& j : jits) {
+        j.second->InvalidateCacheRange(start_address, length);
+    }
 #ifdef ENABLE_MM3D_PRESENTATION
-    // Also invalidate the dormant mode's cache for the active process.
-    auto other = camera_other_jits.find(current_page_table);
-    if(other != camera_other_jits.end()) other->second->InvalidateCacheRange(start_address, length);
+    // Keep the dormant camera-trace JIT set coherent too.
+    for (const auto& j : camera_other_jits) {
+        j.second->InvalidateCacheRange(start_address, length);
+    }
 #endif
 }
 
@@ -1914,17 +1921,67 @@ void ARM_Dynarmic::SetPageTable(const std::shared_ptr<Memory::PageTable>& page_t
     }
 
     auto iter = jits.find(current_page_table);
-    if (iter != jits.end()) {
-        jit = iter->second.get();
-        LoadContext(ctx);
+    if (iter == jits.end()) {
+        iter = jits.emplace(current_page_table, MakeJit()).first;
+        LOG_INFO(Core_ARM11, "Created JIT for core {} page table; {} now live", GetID(),
+                 jits.size());
+    }
+    jit = iter->second.get();
+    LoadContext(ctx);
+
+    PruneStaleJits();
+}
+
+// Drop JITs whose process has died.
+void ARM_Dynarmic::PruneStaleJits() {
+    std::size_t pruned = 0;
+    for (auto it = jits.begin(); it != jits.end();) {
+        if (it->second.get() != jit && it->first.expired()) {
+            it = jits.erase(it);
+            ++pruned;
+        } else {
+            ++it;
+        }
+    }
+    if (pruned != 0) {
+        LOG_INFO(Core_ARM11, "Reclaimed {} stale JIT(s) on core {}. {} now live", pruned, GetID(),
+                 jits.size());
+    }
+}
+
+#ifdef __SWITCH__
+void ARM_Dynarmic::OnCacheDrop() {
+    ++cache_drops_total;
+    ++cache_drops_window;
+
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last_drop_report < std::chrono::seconds(1)) {
         return;
     }
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - last_drop_report).count();
+    const u64 window = cache_drops_window;
+    cache_drops_window = 0;
+    last_drop_report = now;
 
-    auto new_jit = MakeJit();
-    jit = new_jit.get();
-    LoadContext(ctx);
-    jits.emplace(current_page_table, std::move(new_jit));
+    const u64 used_mib = Common::GetHorizonMemoryUsed() >> 20;
+    const u64 total_mib = Common::GetHorizonMemoryTotal() >> 20;
+
+    if (window * 1000 > 4 * static_cast<u64>(elapsed_ms)) {
+        LOG_CRITICAL(Core_ARM11,
+                     "JIT-DIAG FREEZE: recompile storm on core {} - {} cache drops in {} ms ({} "
+                     "total). {} JITs live. heap {}/{} MiB used.",
+                     GetID(), window, elapsed_ms, cache_drops_total, jits.size(), used_mib,
+                     total_mib);
+    } else {
+        LOG_WARNING(Core_ARM11,
+                    "JIT-DIAG: {} cache drop(s) in {} ms on core {} ({} total). {} JITs live. heap "
+                    "{}/{} MiB used.",
+                    window, elapsed_ms, GetID(), cache_drops_total, jits.size(), used_mib,
+                    total_mib);
+    }
 }
+#endif
 
 void ARM_Dynarmic::ServeBreak([[maybe_unused]] int signal) {
 #ifdef ENABLE_GDBSTUB
@@ -1941,6 +1998,12 @@ std::unique_ptr<Dynarmic::A32::Jit> ARM_Dynarmic::MakeJit() {
 #endif
     ) {
         config.page_table = &current_page_table->GetPointerArray();
+        // On Switch the application's page table is mirrored into a 4 GiB host arena.
+        // Point the JIT at it so loads and stores skip the page-table walk. A fault
+        // recompiles the block onto the page-table path above. Zero elsewhere.
+        if (const std::uintptr_t fastmem_base = memory.GetFastmemBase(*current_page_table)) {
+            config.fastmem_pointer = fastmem_base;
+        }
     }
 #ifdef ENABLE_MM3D_PRESENTATION
     if(camera_tracing) config.code_cache_size = 16 * 1024 * 1024;
@@ -1951,6 +2014,11 @@ std::unique_ptr<Dynarmic::A32::Jit> ARM_Dynarmic::MakeJit() {
     // Multi-process state
     config.processor_id = GetID();
     config.global_monitor = &exclusive_monitor.monitor;
+
+#ifdef __SWITCH__
+    config.code_cache_size = 48 * 1024 * 1024;
+    config.code_cache_full_callback = [this] { OnCacheDrop(); };
+#endif
 
     return std::make_unique<Dynarmic::A32::Jit>(config);
 }

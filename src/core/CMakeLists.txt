@@ -3,17 +3,6 @@ add_library(citra_core STATIC EXCLUDE_FROM_ALL
     arm/arm_interface.h
     arm/exception_handler.cpp
     arm/exception_handler.h
-    arm/dyncom/arm_dyncom.cpp
-    arm/dyncom/arm_dyncom.h
-    arm/dyncom/arm_dyncom_dec.cpp
-    arm/dyncom/arm_dyncom_dec.h
-    arm/dyncom/arm_dyncom_interpreter.cpp
-    arm/dyncom/arm_dyncom_interpreter.h
-    arm/dyncom/arm_dyncom_run.h
-    arm/dyncom/arm_dyncom_thumb.cpp
-    arm/dyncom/arm_dyncom_thumb.h
-    arm/dyncom/arm_dyncom_trans.cpp
-    arm/dyncom/arm_dyncom_trans.h
     arm/exclusive_monitor.cpp
     arm/exclusive_monitor.h
     arm/skyeye_common/arm_regformat.h
@@ -498,6 +487,22 @@ add_library(citra_core STATIC EXCLUDE_FROM_ALL
     tracer/recorder.h
 )
 
+if (NOT DEKOPON)
+    target_sources(citra_core PRIVATE
+        arm/dyncom/arm_dyncom.cpp
+        arm/dyncom/arm_dyncom.h
+        arm/dyncom/arm_dyncom_dec.cpp
+        arm/dyncom/arm_dyncom_dec.h
+        arm/dyncom/arm_dyncom_interpreter.cpp
+        arm/dyncom/arm_dyncom_interpreter.h
+        arm/dyncom/arm_dyncom_run.h
+        arm/dyncom/arm_dyncom_thumb.cpp
+        arm/dyncom/arm_dyncom_thumb.h
+        arm/dyncom/arm_dyncom_trans.cpp
+        arm/dyncom/arm_dyncom_trans.h
+    )
+endif()
+
 create_target_directory_groups(citra_core)
 
 target_link_libraries(citra_core PUBLIC citra_common PRIVATE audio_core network video_core)
@@ -543,6 +548,17 @@ if ("x86_64" IN_LIST ARCHITECTURE OR "arm64" IN_LIST ARCHITECTURE)
         arm/dynarmic/arm_tick_counts.cpp
         arm/dynarmic/arm_tick_counts.h
     )
+    if (DEKOPON)
+        target_sources(citra_core PRIVATE
+            arm/dynarmic/horizon_fastmem.cpp
+            arm/dynarmic/horizon_fastmem.h
+            arm/dynarmic/horizon_arena.cpp
+            arm/dynarmic/horizon_arena.h
+        )
+        # horizon_arena.cpp includes <switch.h>, whose types collide with the core/common headers.
+        set_source_files_properties(arm/dynarmic/horizon_arena.cpp PROPERTIES
+            SKIP_PRECOMPILE_HEADERS ON)
+    endif()
     target_link_libraries(citra_core PRIVATE dynarmic)
 endif()
 

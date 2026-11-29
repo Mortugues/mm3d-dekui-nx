@@ -1,121 +1,257 @@
-# DekUI
+<h1 align="center">Dekopon</h1>
 
-This is a mod to make Majora's Mask 3D fully functional on one screen. In fact, the bottom screen isn't even accessible.
+<p align="center">
+  <img src="docs/dekopon_square.webp" alt="Dekopon logo" width="220">
+</p>
 
-Every element that could only be interacted with through the bottom screen has now been brought to the top. Previously large HUD elements have also been adapted
-in an effort to bring it in line with the original game. The goal was to make this game feel like any other console Zelda while also allowing for a very
-customizable experience so it could feel fresh for returning players.
+<p align="center"><sub>Logo by <a href="https://stickymangorice.com/">StickyMangoRice</a></sub></p>
 
-A custom fork of Azahar is used as the backing engine.
+<b>Dekopon</b> is an open-source 3DS emulator for the Nintendo Switch based on Azahar.
 
-**Update:** The Ocarina of Time 3D version of this mod has been released! Try it out [here](https://github.com/tgacquin/oot3d-sariaui)
+The Azahar base currently in use is Azahar 2126.1.1
 
-## Features
+Many many thanks to the Azahar team for creating such an amazing project in the first place!
 
-- Gear, Masks, Items, and Map accessible all through one screen with item models and descriptions preserved
-- 60fps interpolation with CPU (default) and GPU options; select Original in Graphics for 30fps
-- Full Bomber's Notebook functionality on one screen
-- Song menu, song of double time, and give item menus accessible on one screen
-- File select and options on one screen
-- On-screen minimap (hold ZR and press SELECT to hide or show it)
-- Project Restoration features (https://restoration.zora.re/)
-- New toggleable restoration features (classic saving, classic owl statue behavior, classic Song of Double Time, stop Bombers from running up to you)
-  - Classic Saving allows saving at owl statues, but not feather statues. Saving returns to the title screen only when a save from a Song of Time reset already exists.
-- Redesigned HUD elements (smaller and wider textboxes, thicker magic bar) meant to emulate a console-like experience
-- HUD scaling, positioning, spacing, and visibility controls
-- Difficulty options (damage multiplier, adjustable red potion, blue potion, and bottled fairy healing, no heart, rupee, fairy, or magic drops, disabled ammo pickups, rupee loss or moon crash on death, and 2×/3× purchase prices)
-- Widescreen, increased FOV, and slider to adjust camera distance
-- References in text to the bottom screen and other 3DS specific features have been replaced with any new controls for a more console-like experience
-- Correct rupee sounds for HLE audio (for the first time through a 3DS emulator!)
-- Pause menu background image adapts to resolution (3DS/emulators default to 240p)
-- Correct bloom lighting at higher resolutions
-- Custom texture support
-- French and Spanish support with translations for custom button prompts and new dialogue
-- Many other minor changes in camera and HUD elements
-
-## Screenshots
-
-<table>
-  <tr>
-    <td><img width="350" alt="Screenshot 2026-10-02 at 12 47 23 PM" src="https://github.com/user-attachments/assets/b8789b85-ba46-4597-8620-2cb74fd189dd" /></td>
-    <td><img width="350" alt="Screenshot 2026-10-02 at 12 22 54 PM" src="https://github.com/user-attachments/assets/d5ad8081-d427-42d9-a425-e6a5142bbe0f" /></td>
-  </tr>
-  <tr>
-    <td><img width="350" alt="Screenshot 2026-10-02 at 12 24 03 PM" src="https://github.com/user-attachments/assets/db42b110-943d-4cd7-994e-61dc4f5cd797" /></td>
-    <td><img width="350" alt="Screenshot 2026-10-02 at 12 24 33 PM" src="https://github.com/user-attachments/assets/a4b8a4ff-8c8c-4422-939f-098599a2931b" /></td>
-  </tr>
-  <tr>
-    <td><img width="350" alt="Screenshot 2026-10-03 at 2 44 17 PM" src="https://github.com/user-attachments/assets/91f4d8e8-f15e-4e51-a6d0-2977a7d18b1e" /></td>
-    <td><img width="350" alt="Screenshot 2026-10-02 at 12 24 57 PM" src="https://github.com/user-attachments/assets/a86a93a6-683f-4d57-81f0-09e11770c374" /></td>
-  </tr>
-  <tr>
-    <td><img width="350" alt="Screenshot 2026-10-02 at 12 26 27 PM" src="https://github.com/user-attachments/assets/a98b6072-cf63-4340-8103-a65139892c8f" /></td>
-    <td><img width="350" alt="Screenshot 2026-10-02 at 12 27 38 PM" src="https://github.com/user-attachments/assets/168108f2-0b24-4d58-8428-b6c44977741e" /></td>
-  </tr>
-  <tr>
-    <td><img width="350" alt="Screenshot 2026-10-03 at 2 47 16 PM" src="https://github.com/user-attachments/assets/b2301c2d-3763-48db-a270-5b316f288752"/></td>
-    <td></td>
-  </tr>
-</table>
-
-## Getting started
-
-1. Download the latest release corresponding to your platform
-2. Put Majora's Mask 3D (USA 1.1) in the same folder as the application
-3. Run the app. First launch silently checks the game and prepares its files automatically.
-
-**Press F1 to open settings and adjust camera zoom, HUD layout, controls, audio, graphics, restorations and difficulty.**
+<p align="center">
+  <a href="https://ko-fi.com/palindromicbreadloaf">Support Dekopon development on Ko-fi</a>
+</p>
 
 
-## Updating
+# Project status
 
-1. Close DekUI and back up your entire `user` folder.
-2. Extract the complete new release into a separate writable folder.
-3. Copy your existing `user` folder and game file beside the new application.
-4. Launch the new version.
+Currently, the project boots and runs games at mostly full speed (see the (outdated) compatibility list for details: https://cryptpad.fr/sheet/#/2/sheet/view/PJKtoq0haezswSwH8qgEJkp7NWO57qNNL7cq04JsJAM/)\
+\
+Other features include:
+- Full gyro support
+- CIA installation support
+- Switch software (and hardware) keyboard support
+- Multiple screen layouts via R3 (Press the right stick)
+- Virtual touch input
+- Full button remapping support
+- In-game menu accessible via '+' and '-'
+- Cheat, mod (LayeredFS), and texture-pack support
+- System language/region toggle
+- Arctic Base/Azahar Setup Tool support
+  - It should be noted that Streetpass and Spotpass should not be used in games.
+  - There may be a crash related to trying to access these features, so do try to avoid them.
+- Full 3D support via Nintendo Labo VR Kit/Virtual Boy for Nintendo Switch
+- (Virtual) Cartridge insertion support
+- Resolution Upscaling
+- Native 1080p output when docked, switching live as the console is docked and undocked
+- Amiibo (both actual and .bin amiibo images placed in `amiibo`)
+- Camera support via static images placed in `camera`
+- Loading ROMs via USB Mass Storage
+- In-built auto-updater
+- Save management
+- Save states
+- Per-game options
+- Frame generation via LSFG
+- And other things I'm probably forgetting.
 
-Saves, HUD settings, graphics preferences, custom textures, and unrelated mods are preserved. On first launch, recognized older menu layouts update automatically with backups; customized layouts are kept.
+Features currently in the pipeline are:
+- More performance improvements
+- Streetpass/spotpass (If even possible)
 
-If the upgrade fails or is interrupted, the game will not open; relaunch to retry. Resource backups are retained under `user/setup/resource-upgrade-backup-*` after success, or `user/setup/resource-upgrade-pending/backup` while an upgrade is pending. Do not delete your `user` folder or these backups to troubleshoot.
+Feel free to request more features, but do note they may or may not be implemented due to either feasibility or time.
 
-## Troubleshooting
+# Installation
 
-#### Crash with code ___ when launching through Recomp Launcher
+Installation is as simple as downloading the release nro from the [releases](https://github.com/PalindromicBreadLoaf/dekopon/releases) page
+and copying it to your SD card in your standard homebrew location (probably /switch).
 
-Please try launching without Recomp Launcher. It seems to be obscuring what the source of the crash is.
+Your legally acquired ROMs go in `/switch/dekopon/roms/`
+(This can be changed in settings)
 
-#### On Mac, it doesn't detect my .3ds or .cci file even though they're beside the app
+# Cheats, mods and texture packs
 
-Try this:
+All three use the same folder layout as desktop Azahar/Citra, rooted at the dekopon directory on
+your SD card (`/switch/dekopon/` by default). In every path below, `<TITLE_ID>` is the game's Title ID
+in uppercase (e.g. `00040000000EC800`). If you have changed the default path, please reflect that in any of the directories below.
 
-1. Close DekUI and open Terminal.
-2. Type xattr -dr com.apple.quarantine , including the trailing space.
-3. Drag Dekui.app into Terminal, then press Return.
-4. Reopen DekUI.
+## Cheats
 
-Dragging it into the terminal will give the full path of it. It should work from there on out.
+- Put a cheat file at `/switch/dekopon/cheats/<TITLE_ID>.txt`. The format is the standard Gateway / Action Replay format.
+- Open the in-game menu (`+` and `-`) to switch individual cheats on and off while the game runs.
+  Your choices are written back to the cheat file, so they persist across launches.
 
-#### I get an error saying the main partition is encrypted despite having the right version of the game
+## Mods
 
-Please use another legally acquired file of the same USA Version 1.1 .cci or .3ds. Some don't work for some reason.
+Place mod files under `/switch/dekopon/load/mods/<TITLE_ID>/`:
 
-#### The audio is very stuttery and distorted with CPU interpolation on
+Mods are applied when the game boots.
 
-CPU interpolation is expensive due to relying on hardware shaders (done to prevent stuttering and hitching).
+Currently, selecting a mod from a list is not supported. Be sure that the folders under titleID are
+`romfs` `exefs` and/or `exheader.bin`
 
-If this happens, please use GPU interpolation which is much less demanding, but expect hitches as the game builds its shader cache. These should go away after ~2 hours of playing.
+## Texture packs
 
+- Loading: drop a pack in `/switch/dekopon/load/textures/<TITLE_ID>/`, then enable
+  **Custom Textures** in the in-game menu (`+` and `-`). This toggle applies immediately and is
+  remembered. For large packs, `preload_textures = true` loads the whole pack at boot to avoid 
+  in-game hitching, at the cost of more memory. This may run you out of RAM depending on the texture pack size.
+  It's best to use no more than 1080p textures since you'll run out of RAM fast using 4K textures for basically zero visual gain.
+  Also, note that you may run into a crash trying to use too many custom textures and higher resolutions than 1x. There are
+  some safeguards in place to prevent crashes, but it may still happen.
+- Dumping): set `dump_textures = true` in the `[Utility]` config section. Textures
+  the game uses are written to `/switch/dekopon/dump/textures/<TITLE_ID>/`. This setting takes
+  effect on the next launch. (You should also really just do this on PC. Performance will be degraded
+  using this option.)
 
-## Reporting issues
+# Save management
 
-Found a bug or crash? Please report it at:
-https://github.com/tgacquin/mm3d-dekui/issues
+Press `+` on a title in the library to open its details panel, then `Y` for the save tools.
+Inside that panel:
 
-Include your version, operating system, and steps to reproduce the issue.
+- `X` makes a new backup of the save currently on the emulated card.
+- `A` restores the highlighted backup over the emulated save.
+- `Y` deletes the highlighted backup.
+- Left/Right switches between save data and extdata, if the title has extdata.
 
-## Note about this project
+Backups are written to the SD card in Checkpoint's layout, so a real 3DS running Checkpoint
+reads them directly and vice versa:
 
-AI was used extensively for the purpose of identifying each element the game renders and allowing repositioning, scaling, and transforming of them from the bottom screen to the top screen. This project otherwise would not have been feasible for me to do as the game is not yet decompiled and changes have to be done at the assembly level. However, all repositioning/scaling of the elements for a clean interface was done by me and required a lot of forethought in terms of
-how the layouts should look. For those unwilling to try this project because of this, please play the recompilation which is also an excellent way to enjoy this game.
+```
+sdmc:/3ds/Checkpoint/saves/0x<UNIQUEID> <Title>/<backup name>/
+sdmc:/3ds/Checkpoint/extdata/0x<EXTDATAID> <Title>/<backup name>/
+```
 
-Thank you to leoetlino for his work on Project Restoration!
+**Games that use secure values (notably Pokemon games) will not work copying saves from
+Dekopon -> 3DS.** Going the other way is fine.
+
+# Loading games from USB storage
+
+Dekopon mounts USB mass storage automatically, so drives plugged into the dock (or into the console)
+show up without any extra setup. Yyou'll get a notice naming the mount point when one is inserted or
+the opposite if it is removed.
+
+FAT12/16/32, exFAT, NTFS, and EXT2/3/4 (recommended) are the supported filesystems.
+
+To use a ROM folder on an external drive, go to the Paths tab and set **second ROM folder** to a
+folder on said drive.
+
+Please only use the second folder rather for USB. This folder is rescanned asynchronously on each 
+boot so it's okay to be swapped around constantly.
+
+# Updating
+
+Dekopon can update itself. This is found under **Settings > General**.
+
+- **Check for Updates** asks GitHub what the newest release is and offers to install it, or
+  says if you are on the latest version.
+- **Update Channel** picks between *Stable* and *Prerelease*. Stable releases are less likely to
+  have bugs, but may be behind in features.
+- **Release Notes** shows the notes for the build you're on.
+- **Show What's New** controls whether you get a pop-up on boot after a new update explaining what
+  has changed.
+
+Obviously, this needs a working internet connection.
+
+# LSFG
+
+2/3/4x frame generation is supported via LSFG. You must supply your own Lossless.dll downloaded from
+[Steam](https://store.steampowered.com/app/993090/Lossless_Scaling/) to use this feature. Lossless.dll
+should be placed in `sdmc:/switch/dekopon/lsfg/Lossless.dll`. The settings UI (Under Settings > Graphics >
+Frame Generation) will tell you if the file was detected. This has a very large GPU performance impact 
+(much more than increase render resolution), so expect to have to overclock the GPU to get good results
+out of it. I found that 2x is possible in handheld at 460MHz with 25% flow scale. Mess around with the 
+settings to see what best suits you and your perferances.
+
+To enable frame generation, set the `Frame Generation` option to `On:`. This will look weird in the menu,
+as it will say `On: Off`, but that's because the menu is already 60fps, and thus doesn`t need framegen running.
+The second variable is just the status of it currently. In-game, this will change to active for sub-60fps games.
+
+Note on first boot there will be a significant delay when starting the game as the frame generation shaders need
+to be compiled first. This only needs to happen once, then games will boot at the same speed as before again.
+
+There is also the option to increase the multiplier for those that have overclocked their display beyond 60Hz. 
+Note that this is untested (I only have an Erista model...), but it in theory should work? This also greatly 
+increases GPU usage, so a much higher overclock will be needed.
+
+# Amiibo
+
+You can use your actual amiibo figures now in games! Just go to the `Amiibo` tab in the quick menu, then choose
+to scan a real amiibo figure. After this, amiibo scanning will work as it does normally.
+
+Note that this can corrupt your amiibo, so be safe and have backups. I've never experienced corruption, but it is
+possible.
+
+There is one quirk, however, when saving a new game to the amiibo, you will get an error stating to open the menu
+to delete the previously saved data (only one game can exist on an amiibo at a time). This requires you to continue
+to hold the amiibo over the nfc touchpoint while navigating the menu to delete the previously stored information so
+that the game can save the new information to it. It's super janky, I know, but it's the best way I could find, and 
+it only happens once per new amiibo registered to a game. It's easier to just fully wipe the amiibo beforehand if you
+wish to do this. 
+
+# Build instructions
+
+## Required packages
+The current build requires DevkitPro. Please install from here [DevkitPro Install](https://devkitpro.org/wiki/Getting_Started)
+### DevkitPro Packages
+- switch-dev
+- switch-freetype
+- switch-bzip2
+- switch-libpng
+- switch-zlib
+- switch-curl
+- switch-ntfs-3g and switch-lwext4 *(optional. Without them USB drives mount FAT and exFAT only\*\*)*
+- switch-mesa *(only for the legacy GLES backend\*)*
+### System Packages
+- cmake
+- git
+
+\*The default GPU backend is Vulkan via [NXVK](https://github.com/PalindromicBreadLoaf/nxvk)
+NXVK and switch-mesa cannot be included simultaneously, so the driver must be chosen at buildtime.
+NXVK is default since it supports both GL and Vulkan, however, it is possible to swap back to 
+switch-mesa if so desired.
+
+\*\*Both are detected at configure time. If they are missing, configuring prints
+`libusbhsfs: FAT and exFAT support only` and NTFS/EXT drives simply won't mount in that build.
+
+## 1. Clone the repository
+```shell
+git clone --recursive https://github.com/PalindromicBreadLoaf/dekopon.git
+cd dekopon
+```
+
+## 2. Build NXVK
+NXVK has it's own build documentation that lives in the [NXVK repository](https://github.com/PalindromicBreadLoaf/nxvk).
+Please follow that and create a libnvk.a file. Once you've done that you can return here.
+
+Configuring looks for `switch/build/cross/src/nouveau/vulkan/libnvk.a` under `externals/nxvk`.
+If you built nxvk in-place, it should be found automatically.
+
+## 3. Configure
+```shell
+cmake -S . -B build/switch \
+    -DCMAKE_TOOLCHAIN_FILE=$DEVKITPRO/cmake/Switch.cmake \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+```
+
+## 4. Build
+```shell
+cmake --build build/switch --target citra_switch_nro -j$(nproc)
+```
+
+The output nro should be located in build/switch/src/citra_switch/dekopon.nro
+
+# How can I contribute?
+
+### Pull requests
+
+If you want to implement a change and have the technical capability to do so, we would be happy to accept your contributions.
+
+If you are contributing a new feature, it is highly suggested that you first make a Feature Request issue to discuss the addition before writing any code. This is to ensure that your time isn't wasted working on a feature which isn't deemed appropriate for the project.
+
+After creating a pull request, please don't repeatedly merge `master` into your branch. A maintainer will update the branch for you if/when it is appropriate to do so.
+
+### Compatibility reports
+
+Do not ever contact the upstream Azahar project about any issues regarding this port. 
+They have no relation to this project whatsoever and do not wish to deal with random issues regarding it.
+Please only create issues in this repository regarding bugs found here unless they are directly applicable upstream and also happen 
+the exact same as here.
+
+To do so, simply read https://github.com/azahar-emu/compatibility-list/blob/master/CONTRIBUTING.md and follow the instructions.
+
+Contributing compatibility data helps more accurately reflect the current capabilities of the emulator, so it would be highly appreciated if you could go through the reporting process after completing/playing a game.

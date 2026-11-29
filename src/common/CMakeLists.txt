@@ -61,6 +61,8 @@ add_library(citra_common STATIC EXCLUDE_FROM_ALL
     microprofile.cpp
     microprofile.h
     microprofileui.h
+    zone_profiler.cpp
+    zone_profiler.h
     optional_helper.h
     param_package.cpp
     param_package.h
@@ -93,6 +95,7 @@ add_library(citra_common STATIC EXCLUDE_FROM_ALL
     thread.cpp
     thread.h
     thread_queue_list.h
+    thread_worker.cpp
     thread_worker.h
     threadsafe_queue.h
     timer.cpp
@@ -136,6 +139,24 @@ if (ANDROID AND NOT ENABLE_LIBRETRO)
     android_utils.cpp
     android_utils.h
   )
+endif()
+
+# Compiled everywhere so shared code can pin threads (and boost) unconditionally.
+target_sources(citra_common PRIVATE
+  horizon_boost.cpp
+  horizon_boost.h
+  horizon_display.cpp
+  horizon_display.h
+  horizon_meminfo.cpp
+  horizon_meminfo.h
+  horizon_thread.cpp
+  horizon_thread.h
+)
+if (DEKOPON)
+  # <switch.h> pulls in libnx headers that clash with the precompiled header set.
+  set_source_files_properties(horizon_boost.cpp horizon_display.cpp horizon_meminfo.cpp
+                              horizon_thread.cpp
+                              PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 endif()
 
 if (MSVC)

@@ -39,12 +39,15 @@ else()
     target_link_libraries(boost_serialization PUBLIC boost)
 
     # Boost::iostreams
-    add_library(
-        boost_iostreams
-        STATIC
+    set(boost_iostreams_SRC
         ${CMAKE_SOURCE_DIR}/externals/boost/libs/iostreams/src/file_descriptor.cpp
-        ${CMAKE_SOURCE_DIR}/externals/boost/libs/iostreams/src/mapped_file.cpp
     )
+    # Libnx lacks mmap, but it's also not needed
+    if (NOT DEKOPON)
+        list(APPEND boost_iostreams_SRC
+            ${CMAKE_SOURCE_DIR}/externals/boost/libs/iostreams/src/mapped_file.cpp)
+    endif()
+    add_library(boost_iostreams STATIC ${boost_iostreams_SRC})
     target_link_libraries(boost_iostreams PUBLIC boost)
     # Add additional boost libs here; remember to ALIAS them in the root CMakeLists!
 endif()
@@ -72,6 +75,13 @@ else()
     set(CRYPTOPP_BUILD_TESTING OFF CACHE BOOL "")
     set(CRYPTOPP_INSTALL OFF CACHE BOOL "")
     add_subdirectory(cryptopp EXCLUDE_FROM_ALL)
+    if (DEKOPON)
+        # Use arc4random from libnx over the Unix /dev/urandom
+        target_compile_definitions(cryptopp PUBLIC OS_RNG_AVAILABLE NONBLOCKING_RNG_AVAILABLE)
+        target_compile_definitions(cryptopp PRIVATE USE_FREEBSD_ARC4RANDOM)
+        # Switch is hard defined to what it supports in cryptopp
+        target_compile_definitions(cryptopp PRIVATE CRYPTOPP_NO_CPU_FEATURE_PROBES)
+    endif()
 endif()
 
 # dds-ktx
@@ -110,6 +120,19 @@ if ("arm64" IN_LIST ARCHITECTURE)
         target_link_libraries(oaknut INTERFACE merry::oaknut)
     else()
         add_subdirectory(oaknut EXCLUDE_FROM_ALL)
+    endif()
+
+    if (DEKOPON)
+        # Isolate the libnx calls in their own TU and hand them to oaknut through a libnx-free header due to duplicate, differing definitions of u128.
+        add_library(oaknut_horizon_jit STATIC
+            switch_stubs/oaknut/horizon_jit.cpp
+            switch_stubs/oaknut/horizon_jit.h
+        )
+        target_include_directories(oaknut_horizon_jit PUBLIC switch_stubs)
+        target_include_directories(oaknut INTERFACE
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/switch_stubs>)
+        # Since LTO is disabled, we need to propagate the libnx JIT shim to every oaknut consumer
+        target_link_libraries(oaknut INTERFACE $<BUILD_INTERFACE:oaknut_horizon_jit>)
     endif()
 endif()
 
@@ -317,7 +340,32 @@ else()
 endif()
 
 # OpenSSL
-if (USE_SYSTEM_OPENSSL)
+if (DEKOPON)
+    # LibreSSL built for Horizon.
+    set(HAVE_ARC4RANDOM_BUF 1 CACHE INTERNAL "newlib provides arc4random_buf")
+    set(HAVE_ARC4RANDOM_UNIFORM 1 CACHE INTERNAL "newlib provides arc4random_uniform")
+    set(HAVE_ENDIAN_H 1 CACHE INTERNAL "libressl_horizon provides endian.h")
+
+    set(LIBRESSL_SKIP_INSTALL ON CACHE BOOL "")
+    set(OPENSSLDIR "/switch/dekopon/ssl")
+    add_subdirectory(libressl EXCLUDE_FROM_ALL)
+
+    target_sources(crypto_obj PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/libressl/crypto/crypto_lock.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/libressl_horizon/ui_horizon.c")
+
+    foreach(lssl_target crypto_obj ssl_obj)
+        target_include_directories(${lssl_target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/libressl_horizon")
+        target_compile_definitions(${lssl_target} PRIVATE _GNU_SOURCE SSIZE_MAX=__LONG_MAX__ HAVE_INET_NTOP)
+        target_disable_warnings(${lssl_target})
+    endforeach()
+
+    target_include_directories(ssl INTERFACE ./libressl/include)
+    target_disable_warnings(ssl)
+    get_directory_property(OPENSSL_LIBRARIES
+        DIRECTORY libressl
+        DEFINITION OPENSSL_LIBS)
+elseif (USE_SYSTEM_OPENSSL)
     find_package(OpenSSL 1.1)
     set(OPENSSL_LIBRARIES OpenSSL::SSL OpenSSL::Crypto)
 else()
@@ -510,6 +558,108 @@ if (ENABLE_VULKAN)
     if (ANDROID AND "arm64" IN_LIST ARCHITECTURE)
         add_subdirectory(libadrenotools EXCLUDE_FROM_ALL)
     endif()
+endif()
+
+# libusbhsfs for USB mass storage.
+if (DEKOPON)
+    add_subdirectory(libusbhsfs EXCLUDE_FROM_ALL)
+endif()
+
+# NXVK  is consumed as a set of prebuilt static archives rather than an add_subdirectory.
+if (DEKOPON AND ENABLE_VULKAN)
+    set(NXVK_ROOT "${CMAKE_SOURCE_DIR}/externals/nxvk" CACHE PATH
+        "Root of the NXVK checkout that holds the prebuilt driver archives")
+
+    # Archives live under <root>/switch/build/cross.
+    set(_nxvk_root "${NXVK_ROOT}")
+    if (NOT EXISTS "${_nxvk_root}/switch/build/cross/src/nouveau/vulkan/libnvk.a")
+        set(_nxvk_root "${CMAKE_SOURCE_DIR}/../nxvk")
+    endif()
+    set(_nxvk_cross "${_nxvk_root}/switch/build/cross")
+
+    if (NOT EXISTS "${_nxvk_cross}/src/nouveau/vulkan/libnvk.a")
+        message(FATAL_ERROR
+            "NXVK driver archives not found. Build NXVK (its switch/docker + "
+            "meson flow) then set -DNXVK_ROOT=/path/to/nxvk. Looked under "
+            "${NXVK_ROOT}/switch/build/cross and ${CMAKE_SOURCE_DIR}/../nxvk/switch/build/cross")
+    endif()
+    message(STATUS "Using NXVK driver archives from ${_nxvk_cross}")
+
+    if (DEFINED ENV{DEVKITPRO})
+        set(_dkp "$ENV{DEVKITPRO}")
+    else()
+        set(_dkp "${DEVKITPRO}")
+    endif()
+
+    set(_nvk_driver "${_nxvk_cross}/src/nouveau/vulkan/libnvk.a")
+    set(_nvk_support
+        "${_nxvk_cross}/src/util/libmesa_util.a"
+        "${_nxvk_cross}/src/util/libmesa_util_simd.a"
+        "${_nxvk_cross}/src/util/blake3/libblake3.a"
+        "${_nxvk_cross}/src/c11/impl/libmesa_util_c11.a"
+        "${_nxvk_cross}/src/nouveau/compiler/libnak.a"
+        "${_nxvk_cross}/src/nouveau/compiler/libnak_rs.a"
+        "${_nxvk_cross}/src/compiler/rust/libcompiler_c_helpers.a"
+        "${_nxvk_cross}/src/nouveau/headers/libnvidia_headers_c.a"
+        "${_nxvk_cross}/src/nouveau/nil/libnil.a"
+        "${_nxvk_cross}/src/nouveau/nil/liblibnil_format_table.a"
+        "${_nxvk_cross}/src/compiler/nir/libnir.a"
+        "${_nxvk_cross}/src/compiler/libcompiler.a"
+        "${_nxvk_cross}/src/nouveau/mme/libnouveau_mme.a"
+        "${_nxvk_cross}/src/nouveau/winsys/libnouveau_ws.a"
+        "${_nxvk_cross}/src/vulkan/util/libvulkan_util.a"
+        "${_nxvk_cross}/src/compiler/spirv/libvtn.a"
+        "${_nxvk_cross}/src/util/libxmlconfig.a"
+        "${_dkp}/portlibs/switch/lib/libz.a"
+        "${_dkp}/portlibs/switch/lib/libexpat.a"
+    )
+
+    add_library(nxvk_compat OBJECT "${_nxvk_root}/switch/smoke/nvk_compat.c")
+    target_include_directories(nxvk_compat PRIVATE "${_dkp}/libnx/include")
+    target_compile_definitions(nxvk_compat PRIVATE
+        __SWITCH__ _GNU_SOURCE _DEFAULT_SOURCE)
+    target_disable_warnings(nxvk_compat)
+
+    add_library(nxvk INTERFACE)
+    # Keep Mesa's vendored headers off the include path.
+    target_sources(nxvk INTERFACE $<TARGET_OBJECTS:nxvk_compat>)
+    target_link_options(nxvk INTERFACE
+        "-Wl,-u,vk_icdGetInstanceProcAddr"
+        "-Wl,--gc-sections"
+        "-Wl,--whole-archive" "${_nvk_driver}" "-Wl,--no-whole-archive"
+        "-Wl,--start-group"
+        ${_nvk_support}
+        "-lnx" "-lc" "-lm" "-lstdc++" "-pthread"
+        "-Wl,--end-group"
+    )
+endif()
+
+# lsfg-vk
+# GPL-V3-or-later
+if (ENABLE_LSFG)
+    set(_lsfg "${CMAKE_CURRENT_SOURCE_DIR}/lsfg-vk")
+    set(_lsfg_src "")
+    foreach(_dir
+            lsfg-vk-common/src/helpers
+            lsfg-vk-common/src/vulkan
+            lsfg-vk-backend/src
+            lsfg-vk-backend/src/extraction
+            lsfg-vk-backend/src/helpers
+            lsfg-vk-backend/src/shaderchains)
+        file(GLOB _dir_src "${_lsfg}/${_dir}/*.cpp")
+        list(APPEND _lsfg_src ${_dir_src})
+    endforeach()
+
+    add_library(lsfg-vk STATIC ${_lsfg_src})
+    target_include_directories(lsfg-vk
+        PUBLIC
+            "${_lsfg}/lsfg-vk-common/include"
+            "${_lsfg}/lsfg-vk-backend/include"
+        PRIVATE
+            "${_lsfg}/lsfg-vk-backend/src")
+    target_link_libraries(lsfg-vk PUBLIC vulkan-headers)
+    target_compile_features(lsfg-vk PRIVATE cxx_std_20)
+    target_disable_warnings(lsfg-vk)
 endif()
 
 set(XXHASH_BUILD_XXHSUM OFF)

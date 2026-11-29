@@ -2,7 +2,11 @@
 // Licensed under GPLv2 or any later version
 // Refer to the license.txt file included.
 
+#include <array>
+#include <atomic>
 #include <chrono>
+#include <mutex>
+#include <utility>
 #include <boost/algorithm/string/replace.hpp>
 #include <boost/regex.hpp>
 
@@ -183,7 +187,12 @@ public:
                 // Don't close the file so we can print a stacktrace if necessary
                 enabled = false;
             }
-            file->Flush();
+            // Flush occasionally rather than immediately on error.
+            const auto now = std::chrono::steady_clock::now();
+            if (write_limit_exceeded || now - last_flush >= MIN_FLUSH_INTERVAL) {
+                last_flush = now;
+                file->Flush();
+            }
         }
     }
 
@@ -202,9 +211,69 @@ public:
     }
 
 private:
+    static constexpr auto MIN_FLUSH_INTERVAL = std::chrono::milliseconds{250};
+
     std::unique_ptr<FileUtil::IOFile> file;
     bool enabled = true;
     std::size_t bytes_written = 0;
+    std::chrono::steady_clock::time_point last_flush{};
+};
+
+thread_local u32 unfiltered_depth = 0;
+
+/**
+ * Collapses a call site that logs the same line every frame down to a trickle.
+ */
+class RepeatFilter {
+public:
+    struct Decision {
+        bool log;
+        u64 suppressed;
+    };
+
+    Decision Check(const char* filename, unsigned int line_num) {
+        const auto now = std::chrono::steady_clock::now();
+        Slot& slot = slots[SlotIndex(filename, line_num)];
+
+        std::scoped_lock lock{mutex};
+        if (slot.filename != filename || slot.line_num != line_num) {
+            slot = Slot{.filename = filename, .line_num = line_num, .window_start = now,
+                        .in_window = 1};
+            return {true, 0};
+        }
+        if (now - slot.window_start >= WINDOW) {
+            slot.window_start = now;
+            slot.in_window = 1;
+        } else if (slot.in_window < BURST) {
+            ++slot.in_window;
+        } else {
+            ++slot.suppressed;
+            return {false, 0};
+        }
+        return {true, std::exchange(slot.suppressed, u64{0})};
+    }
+
+private:
+    // A call site logs at most BURST times per WINDOW.
+    static constexpr auto WINDOW = std::chrono::seconds{5};
+    static constexpr u32 BURST = 4;
+    static constexpr std::size_t SLOTS = 1024;
+
+    struct Slot {
+        const char* filename = nullptr;
+        unsigned int line_num = 0;
+        std::chrono::steady_clock::time_point window_start{};
+        u32 in_window = 0;
+        u64 suppressed = 0;
+    };
+
+    static std::size_t SlotIndex(const char* filename, unsigned int line_num) {
+        const auto bits = reinterpret_cast<std::uintptr_t>(filename) / alignof(char*) + line_num * 31;
+        return static_cast<std::size_t>(bits) % SLOTS;
+    }
+
+    std::mutex mutex;
+    std::array<Slot, SLOTS> slots{};
 };
 
 /**
@@ -354,8 +423,20 @@ public:
                 backend.Write(new_entry);
                 backend.Flush();
             });
-        } else {
-            message_queue.EmplaceWait(new_entry);
+            return;
+        }
+        if (unfiltered_depth == 0) {
+            const auto repeat = repeat_filter.Check(filename, line_num);
+            if (!repeat.log) {
+                return;
+            }
+            if (repeat.suppressed != 0) {
+                new_entry.message += fmt::format(" (+{} suppressed)", repeat.suppressed);
+            }
+        }
+        if (!message_queue.TryEmplace(std::move(new_entry))) {
+            // Waiting for room makes the emulator wait constantly on logging.
+            dropped_entries.fetch_add(1, std::memory_order_relaxed);
         }
     }
 
@@ -460,6 +541,7 @@ private:
                 // (for example, when the stop token is signaled).
                 if (entry.filename != nullptr) {
                     write_logs();
+                    ReportDroppedEntries();
                 }
             }
             // Drain the logging queue. Only writes out up to MAX_LOGS_TO_WRITE to prevent a
@@ -469,6 +551,19 @@ private:
                 write_logs();
             }
         });
+    }
+
+    // Runs on the backend thread only, once the queue it drains has room again.
+    void ReportDroppedEntries() {
+        const u64 dropped = dropped_entries.exchange(0, std::memory_order_relaxed);
+        if (dropped == 0) {
+            return;
+        }
+        const auto entry =
+            CreateEntry(Class::Log, Level::Warning, "backend.cpp", 0, "ReportDroppedEntries",
+                        fmt::format("Dropped {} log entries, the log could not keep up", dropped),
+                        time_origin);
+        ForEachBackend([&entry](Backend& backend) { backend.Write(entry); });
     }
 
     void StopBackendThread() {
@@ -545,6 +640,8 @@ private:
 #endif
 
     MPSCQueue<Entry> message_queue{};
+    RepeatFilter repeat_filter{};
+    std::atomic<u64> dropped_entries{};
     std::chrono::steady_clock::time_point time_origin{std::chrono::steady_clock::now()};
     std::jthread backend_thread;
 
@@ -556,6 +653,14 @@ private:
 #endif
 };
 } // namespace
+
+ScopedUnfiltered::ScopedUnfiltered() {
+    ++unfiltered_depth;
+}
+
+ScopedUnfiltered::~ScopedUnfiltered() {
+    --unfiltered_depth;
+}
 
 #ifdef HAVE_LIBRETRO
 void LibRetroStart(retro_log_printf_t callback) {

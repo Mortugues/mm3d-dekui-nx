@@ -228,7 +228,7 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
 
     const auto [src_surface_id, src_rect] = GetTexCopySurface(src_params);
     if (!src_surface_id) {
-        return false;
+        return Settings::values.skip_texture_copy.GetValue();
     }
 
     const SurfaceParams src_info = slot_surfaces[src_surface_id];
@@ -412,9 +412,15 @@ typename T::Sampler& RasterizerCache<T>::GetSampler(
         }
     };
 
+    const auto min_filter = get_filter(config.min_filter);
+    const u32 anisotropy = min_filter == TextureFilter::Nearest
+                               ? 1
+                               : Settings::AnisotropyLevel(
+                                     Settings::values.anisotropic_filtering.GetValue());
+
     const SamplerParams params = {
         .mag_filter = get_filter(config.mag_filter),
-        .min_filter = get_filter(config.min_filter),
+        .min_filter = min_filter,
         .mip_filter = get_filter(config.mip_filter),
         .wrap_s = config.wrap_s,
         .wrap_t = config.wrap_t,
@@ -422,6 +428,7 @@ typename T::Sampler& RasterizerCache<T>::GetSampler(
         .lod_min = config.lod.min_level,
         .lod_max = config.lod.max_level,
         .lod_bias = config.lod.bias,
+        .anisotropy = anisotropy,
     };
 
     auto [it, is_new] = samplers.try_emplace(params);
@@ -1023,7 +1030,8 @@ void RasterizerCache<T>::ValidateSurface(SurfaceId surface_id, PAddr addr, u32 s
         }
 
         FlushRegion(params.addr, params.size);
-        if (!use_custom_textures || !UploadCustomSurface(surface_id, interval)) {
+        const bool try_custom = use_custom_textures && custom_tex_manager.HasMaterials();
+        if (!try_custom || !UploadCustomSurface(surface_id, interval)) {
             UploadSurface(surface, interval);
         }
         notify_validated(params.GetInterval());
@@ -1111,6 +1119,12 @@ bool RasterizerCache<T>::UploadCustomSurface(SurfaceId surface_id, SurfaceInterv
     }
     if (level != 0 && custom_tex_manager.SkipMipmaps()) {
         return true;
+    }
+
+    // Once the decoded custom-texture set reaches the memory budget, stop pulling in
+    // new textures so a large pack can't exhaust the heap.
+    if (material->IsUnloaded() && custom_tex_manager.IsOverMemoryBudget()) {
+        return false;
     }
 
     surface.flags |= SurfaceFlagBits::Custom;
@@ -1345,6 +1359,9 @@ void RasterizerCache<T>::InvalidateRegion(PAddr addr, u32 size, SurfaceId region
         // If the CPU is invalidating this region we want to remove it
         // to (likely) mark the memory pages as uncached
         if (!region_owner_id && size <= 8) {
+            if (Settings::values.skip_cpu_write) {
+                return;
+            }
             FlushRegion(surface.addr, surface.size, surface_id);
             remove_surfaces.push_back(surface_id);
             return;

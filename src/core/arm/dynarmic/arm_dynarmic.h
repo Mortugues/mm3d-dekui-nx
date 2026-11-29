@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <map>
 #include <memory>
 #include <dynarmic/interface/A32/a32.h>
@@ -65,6 +66,10 @@ protected:
 
 private:
     void ServeBreak(int signal);
+    void PruneStaleJits();
+#ifdef __SWITCH__
+    void OnCacheDrop();
+#endif
 
     friend class DynarmicUserCallbacks;
     Core::System& system;
@@ -75,7 +80,10 @@ private:
 #ifdef ENABLE_MM3D_PRESENTATION
     void UpdateCameraTraceMode();
     bool camera_tracing = false;
-    std::map<std::shared_ptr<Memory::PageTable>, std::unique_ptr<Dynarmic::A32::Jit>> camera_other_jits;
+    // Same container type as `jits`: UpdateCameraTraceMode swaps the two sets.
+    std::map<std::weak_ptr<Memory::PageTable>, std::unique_ptr<Dynarmic::A32::Jit>,
+             std::owner_less<>>
+        camera_other_jits;
 #endif
     u32 fpexc = 0;
     CP15State cp15_state;
@@ -83,7 +91,17 @@ private:
 
     Dynarmic::A32::Jit* jit = nullptr;
     std::shared_ptr<Memory::PageTable> current_page_table = nullptr;
-    std::map<std::shared_ptr<Memory::PageTable>, std::unique_ptr<Dynarmic::A32::Jit>> jits;
+    // Keyed weakly so a process's JIT is not kept alive past the process itself.
+    std::map<std::weak_ptr<Memory::PageTable>, std::unique_ptr<Dynarmic::A32::Jit>,
+             std::owner_less<>>
+        jits;
+
+#ifdef __SWITCH__
+    // Whole-cache drop accounting for the freeze diagnostic.
+    u64 cache_drops_total = 0;
+    u64 cache_drops_window = 0;
+    std::chrono::steady_clock::time_point last_drop_report{};
+#endif
 };
 
 } // namespace Core

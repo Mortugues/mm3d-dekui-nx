@@ -6,6 +6,7 @@
 
 #include "common/common_paths.h"
 #include "common/file_util.h"
+#include "common/horizon_thread.h"
 #include "common/logging/log.h"
 #include "common/microprofile.h"
 #include "common/scope_exit.h"
@@ -58,6 +59,22 @@ AttribLoadFlags MakeAttribLoadFlag(Pica::PipelineRegs::VertexAttributeFormat for
     }
 }
 
+std::size_t GetCompileWorkerCount() {
+#ifdef __SWITCH__
+    // Horizon only grants cores 0-2, of which core 1 is audio and core 2 is the guest JIT.
+    return 1;
+#else
+    return std::max(std::thread::hardware_concurrency(), 2U) / 2;
+#endif
+}
+
+#ifdef __SWITCH__
+Common::ThreadPriority GetCompileWorkerPriority(bool async_shader_compilation) {
+    return async_shader_compilation ? Common::ThreadPriority::Low
+                                    : Common::ThreadPriority::Normal;
+}
+#endif
+
 constexpr std::array<vk::DescriptorSetLayoutBinding, 6> BUFFER_BINDINGS = {{
     {0, vk::DescriptorType::eUniformBufferDynamic, 1, vk::ShaderStageFlagBits::eVertex},
     {1, vk::DescriptorType::eUniformBufferDynamic, 1,
@@ -85,10 +102,23 @@ constexpr std::array<vk::DescriptorSetLayoutBinding, 2> UTILITY_BINDINGS = {{
 PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                              RenderManager& renderpass_cache_, DescriptorUpdateQueue& update_queue_)
     : instance{instance_}, scheduler{scheduler_}, renderpass_cache{renderpass_cache_},
-      update_queue{update_queue_},
-      num_worker_threads{std::max(std::thread::hardware_concurrency(), 2U) / 2},
+      update_queue{update_queue_}, num_worker_threads{GetCompileWorkerCount()},
+      async_shader_compilation{Settings::values.async_shader_compilation.GetValue()},
+#ifdef __SWITCH__
+      pipeline_workers{num_worker_threads,
+                       "Pipeline workers",
+                       {},
+                       {Common::Horizon::CoreAudio},
+                       GetCompileWorkerPriority(async_shader_compilation)},
+      shader_workers{num_worker_threads,
+                     "Shader workers",
+                     {},
+                     {Common::Horizon::CoreFrontend},
+                     GetCompileWorkerPriority(async_shader_compilation)},
+#else
       pipeline_workers{num_worker_threads, "Pipeline workers"},
       shader_workers{num_worker_threads, "Shader workers"},
+#endif
       descriptor_heaps{
           DescriptorHeap{instance, scheduler.GetMasterSemaphore(), BUFFER_BINDINGS, 32},
           DescriptorHeap{instance, scheduler.GetMasterSemaphore(), TEXTURE_BINDINGS<1>},
@@ -180,15 +210,23 @@ PipelineCache::~PipelineCache() {
     if (hybrid_enabled)
         LOG_INFO(Render_Vulkan, "Hybrid fragment shaders: fallback draws={} cold pipeline waits={}",
                  hybrid_draws, hybrid_cold_waits);
-    pipeline_workers.WaitForRequests();
-    shader_workers.WaitForRequests();
+    WaitForCompileWorkers();
     SaveDriverPipelineDiskCache();
+}
+
+void PipelineCache::WaitForCompileWorkers() {
+    shader_workers.WaitForRequests();
+    pipeline_workers.WaitForRequests();
 }
 
 void PipelineCache::LoadCache(const std::atomic_bool& stop_loading,
                               const VideoCore::DiskResourceLoadCallback& callback) {
+    WaitForCompileWorkers();
     LoadDriverPipelineDiskCache(stop_loading, callback);
     LoadDiskCache(stop_loading, callback);
+    if (!async_shader_compilation && !stop_loading.load()) {
+        WaitForCompileWorkers();
+    }
 }
 
 void PipelineCache::SwitchCache(u64 title_id, const std::atomic_bool& stop_loading,
@@ -199,6 +237,11 @@ void PipelineCache::SwitchCache(u64 title_id, const std::atomic_bool& stop_loadi
                   title_id);
         return;
     }
+
+    // GraphicsPipeline jobs retain pointers into the current ShaderDiskCache and a raw handle to
+    // driver_pipeline_cache. Finish them before replacing the driver cache or allowing
+    // SwitchDiskCache to erase the old manager.
+    WaitForCompileWorkers();
 
     // Make sure we have a valid pipeline cache before switching
     if (!driver_pipeline_cache) {
@@ -220,6 +263,9 @@ void PipelineCache::SwitchCache(u64 title_id, const std::atomic_bool& stop_loadi
 
     // Switch the disk shader cache after driver cache is switched
     SwitchDiskCache(title_id, stop_loading, callback);
+    if (!async_shader_compilation && !stop_loading.load()) {
+        WaitForCompileWorkers();
+    }
 }
 
 void PipelineCache::LoadDriverPipelineDiskCache(
@@ -408,6 +454,27 @@ void PipelineCache::SwitchDiskCache(u64 title_id, const std::atomic_bool& stop_l
     }
 }
 
+void PipelineCache::WaitPipelineBuilt(GraphicsPipeline& pipeline) {
+    const auto start = std::chrono::steady_clock::now();
+    pipeline.WaitDone();
+    const auto now = std::chrono::steady_clock::now();
+
+    compile_stall += now - start;
+    compile_stall_count++;
+
+    if (now - last_stall_report < STALL_REPORT_INTERVAL) {
+        return;
+    }
+    const auto stall_ms = std::chrono::duration_cast<std::chrono::milliseconds>(compile_stall);
+    if (stall_ms >= MIN_REPORTED_STALL) {
+        LOG_INFO(Render_Vulkan, "Blocked {} ms on {} pipeline compiles", stall_ms.count(),
+                 compile_stall_count);
+    }
+    last_stall_report = now;
+    compile_stall = {};
+    compile_stall_count = 0;
+}
+
 bool PipelineCache::BindPipeline(PipelineInfo& info, bool wait_built) {
     MICROPROFILE_SCOPE(Vulkan_Bind);
 
@@ -435,11 +502,16 @@ bool PipelineCache::BindPipeline(PipelineInfo& info, bool wait_built) {
                 ++hybrid_cold_waits;
                 // A previously unseen family/pipeline can still require a
                 // first build. Never skip geometry or use incompatible state.
+                // Dekopon waits here rather than inside the recorded command.
                 pipeline->TryBuild(true);
+                WaitPipelineBuilt(*pipeline);
             }
         }
-    } else if (!pipeline->IsDone() && !pipeline->TryBuild(wait_built)) {
-        return false;
+    } else if (!pipeline->IsDone()) {
+        if (!pipeline->TryBuild(wait_built)) {
+            return false;
+        }
+        WaitPipelineBuilt(*pipeline);
     }
 
     const bool is_dirty = scheduler.IsStateDirty(StateFlags::Pipeline);
@@ -450,7 +522,11 @@ bool PipelineCache::BindPipeline(PipelineInfo& info, bool wait_built) {
                       current_rasterization = current_info.state.rasterization,
                       current_depth_stencil = current_info.state.depth_stencil,
                       rasterization = info.state.rasterization,
-                      depth_stencil = info.state.depth_stencil](vk::CommandBuffer cmdbuf) {
+                      depth_stencil = info.state.depth_stencil,
+                      current_blending = current_info.state.blending,
+                      blending = info.state.blending,
+                      color_write_mask = info.GetFinalColorWriteMask(instance)](
+                         vk::CommandBuffer cmdbuf) {
         if (dynamic.viewport != current_dynamic.viewport || is_dirty) {
             const vk::Viewport vk_viewport = {
                 .x = static_cast<f32>(dynamic.viewport.left),
@@ -545,10 +621,28 @@ bool PipelineCache::BindPipeline(PipelineInfo& info, bool wait_built) {
             }
         }
 
-        if (pipeline_dirty) {
-            if (!pipeline->IsDone()) {
-                pipeline->WaitDone();
+        if (instance.IsDynamicBlendSupported() && (!(blending == current_blending) || is_dirty)) {
+            const vk::Bool32 blend_enable = blending.blend_enable != 0;
+            const vk::ColorBlendEquationEXT equation = {
+                .srcColorBlendFactor = PicaToVK::BlendFunc(blending.src_color_blend_factor),
+                .dstColorBlendFactor = PicaToVK::BlendFunc(blending.dst_color_blend_factor),
+                .colorBlendOp = PicaToVK::BlendEquation(blending.color_blend_eq),
+                .srcAlphaBlendFactor = PicaToVK::BlendFunc(blending.src_alpha_blend_factor),
+                .dstAlphaBlendFactor = PicaToVK::BlendFunc(blending.dst_alpha_blend_factor),
+                .alphaBlendOp = PicaToVK::BlendEquation(blending.alpha_blend_eq),
+            };
+
+            cmdbuf.setColorBlendEnableEXT(0, blend_enable);
+            cmdbuf.setColorBlendEquationEXT(0, equation);
+            cmdbuf.setColorWriteMaskEXT(0, static_cast<vk::ColorComponentFlags>(color_write_mask));
+
+            if (instance.IsDynamicLogicOpSupported()) {
+                cmdbuf.setLogicOpEnableEXT(!blend_enable);
+                cmdbuf.setLogicOpEXT(PicaToVK::LogicOp(blending.logic_op));
             }
+        }
+
+        if (pipeline_dirty) {
             cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline->Handle());
         }
 

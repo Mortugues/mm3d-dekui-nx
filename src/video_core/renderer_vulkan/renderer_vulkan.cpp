@@ -2,6 +2,7 @@
 // Licensed under GPLv2 or any later version
 // Refer to the license.txt file included.
 
+#include "common/alignment.h"
 #ifdef ENABLE_MM3D_PRESENTATION
 #include "mm3d/interpolation_performance.h"
 #include "mm3d/effect_capture.h"
@@ -13,9 +14,11 @@
 #include "common/memory_detect.h"
 #include "common/microprofile.h"
 #include "common/settings.h"
+#include "core/3ds.h"
 #include "core/core.h"
 #include "core/frontend/emu_window.h"
 #include "video_core/gpu.h"
+#include "video_core/overlay.h"
 #include "video_core/pica/pica_core.h"
 #include "video_core/renderer_vulkan/renderer_vulkan.h"
 #include "video_core/renderer_vulkan/vk_memory_util.h"
@@ -28,6 +31,17 @@
 
 #include "video_core/host_shaders/vulkan_cursor_frag.h"
 #include "video_core/host_shaders/vulkan_cursor_vert.h"
+#include "video_core/host_shaders/vulkan_overlay_frag.h"
+#include "video_core/host_shaders/vulkan_overlay_vert.h"
+#include "video_core/renderer_vulkan/overlay_font.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <string_view>
+#include <vector>
 
 #include <vk_mem_alloc.h>
 #ifdef ENABLE_MM3D_PRESENTATION
@@ -60,6 +74,11 @@ struct ScreenRectVertex {
 };
 
 constexpr u32 VERTEX_BUFFER_SIZE = sizeof(ScreenRectVertex) * 8192;
+
+// The on-screen overlay gets its own ring, kept separate from the present vertex_buffer above.
+// Sharing a ring causes memory exhaustion and thus the menu to overwrite its own tail,
+// causing a crash.
+constexpr u32 OVERLAY_VERTEX_BUFFER_SIZE = sizeof(float) * 4 * 32768;
 
 constexpr std::array<f32, 4 * 4> MakeOrthographicMatrix(u32 width, u32 height) {
     // clang-format off
@@ -129,6 +148,8 @@ RendererVulkan::RendererVulkan(Core::System& system, Pica::PicaCore& pica_,
       main_present_window{window, instance, scheduler, IsLowRefreshRate(), true},
       vertex_buffer{instance, scheduler, vk::BufferUsageFlagBits::eVertexBuffer,
                     VERTEX_BUFFER_SIZE},
+      overlay_vertex_buffer{instance, scheduler, vk::BufferUsageFlagBits::eVertexBuffer,
+                            OVERLAY_VERTEX_BUFFER_SIZE},
       update_queue{instance}, rasterizer{memory,
                                          pica,
                                          system.CustomTexManager(),
@@ -141,18 +162,25 @@ RendererVulkan::RendererVulkan(Core::System& system, Pica::PicaCore& pica_,
                                          main_present_window.ImageCount()},
       present_heap{instance, scheduler.GetMasterSemaphore(), PRESENT_BINDINGS, 32} {
     CompileShaders();
+    CreateOverlayFont();
     BuildLayouts();
     BuildPipelines();
     if (secondary_window) {
         secondary_present_window_ptr = std::make_unique<PresentWindow>(
             *secondary_window, instance, scheduler, IsLowRefreshRate());
     }
+#ifdef ENABLE_LSFG
+    main_present_window.SetOverlayRecorder(this);
+#endif
 }
 
 RendererVulkan::~RendererVulkan() {
     vk::Device device = instance.GetDevice();
     scheduler.Finish();
     main_present_window.WaitPresent();
+#ifdef ENABLE_LSFG
+    main_present_window.SetOverlayRecorder(nullptr);
+#endif
     device.waitIdle();
 
     device.destroyShaderModule(present_vertex_shader);
@@ -177,15 +205,56 @@ RendererVulkan::~RendererVulkan() {
 #endif
     device.destroyShaderModule(cursor_vertex_shader);
     device.destroyShaderModule(cursor_fragment_shader);
+
+    device.destroyPipeline(overlay_pipeline);
+    device.destroyShaderModule(overlay_vertex_shader);
+    device.destroyShaderModule(overlay_fragment_shader);
+    device.destroySampler(overlay_font_sampler);
+    device.destroyImageView(overlay_font_view);
+    vmaDestroyImage(instance.GetAllocator(), overlay_font_image, overlay_font_allocation);
+}
+
+std::array<bool, 3> RendererVulkan::GetPresentedScreens() const {
+    // The screenshot pass runs off its own layout, so give it everything.
+    if (settings.screenshot_requested.load(std::memory_order_relaxed)) {
+        return {true, true, true};
+    }
+
+    std::array<bool, 3> presented{};
+    const auto mark = [&presented](const Layout::FramebufferLayout& layout) {
+        if (layout.top_screen_enabled) {
+            if (layout.render_3d_mode == Settings::StereoRenderOption::Off) {
+                const u32 eye = static_cast<u32>(Settings::values.mono_render_option.GetValue());
+                presented[eye] = true;
+            } else {
+                presented[0] = presented[1] = true;
+            }
+        }
+        presented[2] |= layout.bottom_screen_enabled;
+    };
+
+    mark(render_window.GetFramebufferLayout());
+    if (secondary_window) {
+        mark(secondary_window->GetFramebufferLayout());
+    }
+    return presented;
 }
 
 void RendererVulkan::PrepareRendertarget() {
     const auto& framebuffer_config = pica.regs.framebuffer_config;
     const auto& regs_lcd = pica.regs_lcd;
+    const auto presented = GetPresentedScreens();
     for (u32 i = 0; i < 3; i++) {
         const u32 fb_id = i == 2 ? 1 : 0;
         const auto& framebuffer = framebuffer_config[fb_id];
         auto& texture = screen_infos[i].texture;
+
+        // A hidden screen still has to hold a live view for the present descriptor set, so point it
+        // back at its own texture; the cache surface it was showing may since have been retired.
+        if (!presented[i] && texture.image_view) {
+            screen_infos[i].image_view = texture.image_view;
+            continue;
+        }
 
         const auto color_fill = fb_id == 0 ? regs_lcd.color_fill_top : regs_lcd.color_fill_bottom;
         if (color_fill.is_enabled) {
@@ -251,6 +320,68 @@ void RendererVulkan::PrepareDraw(Frame* frame, const Layout::FramebufferLayout& 
         cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout, 0, present_set, {});
     });
 }
+
+namespace {
+Layout::FramebufferLayout ScaleLayoutToNative(const Layout::FramebufferLayout& layout,
+                                              u32 resolution_scale) {
+    const u32 native_top = layout.is_rotated ? Core::kScreenTopWidth : Core::kScreenTopHeight;
+    const u32 native_bottom =
+        layout.is_rotated ? Core::kScreenBottomWidth : Core::kScreenBottomHeight;
+
+    const auto needed = [resolution_scale](const Common::Rectangle<u32>& rect, u32 native) {
+        const u32 width = rect.GetWidth();
+        return width == 0
+                   ? 0.0f
+                   : static_cast<float>(native * resolution_scale) / static_cast<float>(width);
+    };
+
+    float scale = 0.0f;
+    if (layout.top_screen_enabled) {
+        scale = std::max(scale, needed(layout.top_screen, native_top));
+    }
+    if (layout.bottom_screen_enabled) {
+        scale = std::max(scale, needed(layout.bottom_screen, native_bottom));
+    }
+    if (layout.additional_screen_enabled) {
+        scale = std::max(scale,
+                         needed(layout.additional_screen,
+                                layout.additional_screen_is_bottom ? native_bottom : native_top));
+    }
+
+    if (!(scale > 0.0f) || scale >= 1.0f) {
+        return layout;
+    }
+
+    const u32 width = std::max(1u, static_cast<u32>(std::lround(layout.width * scale)));
+    const u32 height = std::max(1u, static_cast<u32>(std::lround(layout.height * scale)));
+
+    const auto coord = [&](u32 value, u32 from, u32 to) {
+        return value >= from ? to : static_cast<u32>(std::lround(value * scale));
+    };
+    const auto scale_rect = [&](const Common::Rectangle<u32>& rect) {
+        return Common::Rectangle<u32>{
+            coord(rect.left, layout.width, width),
+            coord(rect.top, layout.height, height),
+            coord(rect.right, layout.width, width),
+            coord(rect.bottom, layout.height, height),
+        };
+    };
+
+    Layout::FramebufferLayout reduced = layout;
+    reduced.width = width;
+    reduced.height = height;
+    reduced.top_screen = scale_rect(layout.top_screen);
+    reduced.bottom_screen = scale_rect(layout.bottom_screen);
+    reduced.additional_screen = scale_rect(layout.additional_screen);
+    reduced.cardboard.top_screen_right_eye =
+        static_cast<u32>(std::lround(layout.cardboard.top_screen_right_eye * scale));
+    reduced.cardboard.bottom_screen_right_eye =
+        static_cast<u32>(std::lround(layout.cardboard.bottom_screen_right_eye * scale));
+    reduced.cardboard.user_x_shift =
+        static_cast<s32>(std::lround(layout.cardboard.user_x_shift * scale));
+    return reduced;
+}
+} // Anonymous namespace
 
 void RendererVulkan::RenderToWindow(PresentWindow& window, const Layout::FramebufferLayout& layout,
                                     bool flipped) {
@@ -335,8 +466,12 @@ void RendererVulkan::RenderToWindow(PresentWindow& window, const Layout::Framebu
     if(menu_capture_pair || (menu_capture_at && capture_now>=menu_capture_at+20000000))
         MM3D::CameraMidpoint::capture_menu_pair_at_us=0;
 #endif
-    if (passes==2 || !Settings::values.use_skip_duplicate_frames.GetValue() ||
-        Core::PerfStats::game_frames_updated) {
+    const bool skip_duplicates = Settings::values.use_skip_duplicate_frames.GetValue()
+#ifdef ENABLE_LSFG
+                                 || Settings::values.use_frame_generation.GetValue()
+#endif
+        ;
+    if (passes==2 || !skip_duplicates || Core::PerfStats::game_frames_updated) {
         for(unsigned pass=0;pass<passes;++pass) {
 #ifdef ENABLE_MM3D_PRESENTATION
         midpoint_presenting=passes==2 && pass==0;
@@ -360,11 +495,29 @@ void RendererVulkan::RenderToWindow(PresentWindow& window, const Layout::Framebu
         frame->interpolated_pair=passes==2;
 #endif
 
-        if (layout.width != frame->width || layout.height != frame->height) {
+        Layout::FramebufferLayout compose_layout = layout;
+#ifdef ENABLE_LSFG
+        frame->overlays_deferred = false;
+        if (&window == &main_present_window) {
+            frame->frame_gen = window.ClassifyFrameGeneration();
+            if (frame->frame_gen.state == VideoCore::FrameGenerationState::Active &&
+                window.CanScalePresent()) {
+                compose_layout = ScaleLayoutToNative(layout, GetResolutionScaleFactor());
+                frame->overlays_deferred =
+                    compose_layout.width != layout.width || compose_layout.height != layout.height;
+            }
+        } else {
+            frame->frame_gen = {};
+        }
+#endif
+
+        if (compose_layout.width != frame->width || compose_layout.height != frame->height) {
             window.WaitPresent();
             scheduler.Finish();
-            window.RecreateFrame(frame, layout.width, layout.height);
+            window.RecreateFrame(frame, compose_layout.width, compose_layout.height);
         }
+        frame->present_width = layout.width;
+        frame->present_height = layout.height;
 
         clear_color.float32[0] = Settings::values.bg_red.GetValue();
         clear_color.float32[1] = Settings::values.bg_green.GetValue();
@@ -375,7 +528,7 @@ void RendererVulkan::RenderToWindow(PresentWindow& window, const Layout::Framebu
 #ifdef ENABLE_MM3D_PRESENTATION
         MM3D::InterpolationPerformance::Scope timing{MM3D::InterpolationPerformance::Part::Compose};
 #endif
-        DrawScreens(frame, layout, flipped);
+        DrawScreens(frame, compose_layout, layout, flipped);
         }
 #ifdef ENABLE_MM3D_PRESENTATION
         if(capture_pair)CaptureMidpointFrame(frame,FileUtil::GetUserPath(FileUtil::UserPath::LogDir)+
@@ -456,6 +609,11 @@ void RendererVulkan::CompileShaders() {
     cursor_fragment_shader =
         Compile(HostShaders::VULKAN_CURSOR_FRAG, vk::ShaderStageFlagBits::eFragment, device);
 
+    overlay_vertex_shader =
+        Compile(HostShaders::VULKAN_OVERLAY_VERT, vk::ShaderStageFlagBits::eVertex, device);
+    overlay_fragment_shader =
+        Compile(HostShaders::VULKAN_OVERLAY_FRAG, vk::ShaderStageFlagBits::eFragment, device);
+
     for (std::size_t i = 0; i < present_samplers.size(); i++) {
         const bool linear = i == 0;
         const vk::Filter filter_mode = linear ? vk::Filter::eLinear : vk::Filter::eNearest;
@@ -481,6 +639,185 @@ void RendererVulkan::CompileShaders() {
     }
 }
 
+void RendererVulkan::CreateOverlayFont() {
+    vk::Device device = instance.GetDevice();
+
+    // R8 coverage atlas holding the glyphs.
+    const vk::ImageCreateInfo image_info = {
+        .imageType = vk::ImageType::e2D,
+        .format = vk::Format::eR8Unorm,
+        .extent = {static_cast<u32>(OverlayFont::kAtlasWidth),
+                   static_cast<u32>(OverlayFont::kAtlasHeight), 1},
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = vk::SampleCountFlagBits::e1,
+        .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst,
+    };
+    const VmaAllocationCreateInfo alloc_info = {
+        .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT,
+        .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+    };
+    VkImage unsafe_image{};
+    VkImageCreateInfo unsafe_image_info = static_cast<VkImageCreateInfo>(image_info);
+    VkResult result = vmaCreateImage(instance.GetAllocator(), &unsafe_image_info, &alloc_info,
+                                     &unsafe_image, &overlay_font_allocation, nullptr);
+    if (result != VK_SUCCESS) [[unlikely]] {
+        LOG_CRITICAL(Render_Vulkan, "Failed allocating overlay font atlas with error {}", result);
+        UNREACHABLE();
+    }
+    overlay_font_image = vk::Image{unsafe_image};
+
+    const vk::ImageViewCreateInfo view_info = {
+        .image = overlay_font_image,
+        .viewType = vk::ImageViewType::e2D,
+        .format = vk::Format::eR8Unorm,
+        .subresourceRange{
+            .aspectMask = vk::ImageAspectFlagBits::eColor,
+            .baseMipLevel = 0,
+            .levelCount = 1,
+            .baseArrayLayer = 0,
+            .layerCount = 1,
+        },
+    };
+    overlay_font_view = device.createImageView(view_info);
+
+    const vk::SamplerCreateInfo sampler_info = {
+        .magFilter = vk::Filter::eLinear,
+        .minFilter = vk::Filter::eLinear,
+        .mipmapMode = vk::SamplerMipmapMode::eNearest,
+        .addressModeU = vk::SamplerAddressMode::eClampToEdge,
+        .addressModeV = vk::SamplerAddressMode::eClampToEdge,
+        .addressModeW = vk::SamplerAddressMode::eClampToEdge,
+        .anisotropyEnable = false,
+        .compareEnable = false,
+        .borderColor = vk::BorderColor::eFloatTransparentBlack,
+        .unnormalizedCoordinates = false,
+    };
+    overlay_font_sampler = device.createSampler(sampler_info);
+
+    const vk::DeviceSize atlas_size = sizeof(OverlayFont::kAtlas);
+    const vk::BufferCreateInfo staging_info = {
+        .size = atlas_size,
+        .usage = vk::BufferUsageFlagBits::eTransferSrc,
+    };
+    const VmaAllocationCreateInfo staging_alloc_info = {
+        .flags = VMA_ALLOCATION_CREATE_MAPPED_BIT |
+                 VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
+        .usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+    };
+    VkBuffer unsafe_staging{};
+    VmaAllocation staging_allocation{};
+    VmaAllocationInfo staging_mapped{};
+    VkBufferCreateInfo unsafe_staging_info = static_cast<VkBufferCreateInfo>(staging_info);
+    result = vmaCreateBuffer(instance.GetAllocator(), &unsafe_staging_info, &staging_alloc_info,
+                             &unsafe_staging, &staging_allocation, &staging_mapped);
+    if (result != VK_SUCCESS) [[unlikely]] {
+        LOG_CRITICAL(Render_Vulkan, "Failed allocating overlay font staging buffer with error {}",
+                     result);
+        UNREACHABLE();
+    }
+    std::memcpy(staging_mapped.pMappedData, OverlayFont::kAtlas, atlas_size);
+    vk::Buffer staging_buffer{unsafe_staging};
+
+    renderpass_cache.EndRendering();
+    scheduler.Record([image = overlay_font_image, staging_buffer,
+                      width = static_cast<u32>(OverlayFont::kAtlasWidth),
+                      height = static_cast<u32>(OverlayFont::kAtlasHeight)](
+                         vk::CommandBuffer cmdbuf) {
+        const vk::ImageSubresourceRange range = {
+            .aspectMask = vk::ImageAspectFlagBits::eColor,
+            .baseMipLevel = 0,
+            .levelCount = 1,
+            .baseArrayLayer = 0,
+            .layerCount = 1,
+        };
+        const vk::ImageMemoryBarrier to_transfer = {
+            .srcAccessMask = vk::AccessFlagBits::eNone,
+            .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+            .oldLayout = vk::ImageLayout::eUndefined,
+            .newLayout = vk::ImageLayout::eTransferDstOptimal,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = image,
+            .subresourceRange = range,
+        };
+        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTopOfPipe,
+                               vk::PipelineStageFlagBits::eTransfer, {}, {}, {}, to_transfer);
+
+        const vk::BufferImageCopy copy = {
+            .bufferOffset = 0,
+            .bufferRowLength = 0,
+            .bufferImageHeight = 0,
+            .imageSubresource{
+                .aspectMask = vk::ImageAspectFlagBits::eColor,
+                .mipLevel = 0,
+                .baseArrayLayer = 0,
+                .layerCount = 1,
+            },
+            .imageOffset = {0, 0, 0},
+            .imageExtent = {width, height, 1},
+        };
+        cmdbuf.copyBufferToImage(staging_buffer, image, vk::ImageLayout::eTransferDstOptimal, copy);
+
+        const vk::ImageMemoryBarrier to_shader = {
+            .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+            .dstAccessMask = vk::AccessFlagBits::eShaderRead,
+            .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+            .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = image,
+            .subresourceRange = range,
+        };
+        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                               vk::PipelineStageFlagBits::eFragmentShader, {}, {}, {}, to_shader);
+    });
+    scheduler.Finish();
+    vmaDestroyBuffer(instance.GetAllocator(), staging_buffer, staging_allocation);
+
+    // A persistent descriptor set bound to the atlas.
+    const vk::DescriptorSetLayoutBinding binding = {
+        .binding = 0,
+        .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+        .descriptorCount = 1,
+        .stageFlags = vk::ShaderStageFlagBits::eFragment,
+    };
+    overlay_descriptor_layout = device.createDescriptorSetLayoutUnique({
+        .bindingCount = 1,
+        .pBindings = &binding,
+    });
+    const vk::DescriptorPoolSize pool_size = {
+        .type = vk::DescriptorType::eCombinedImageSampler,
+        .descriptorCount = 1,
+    };
+    overlay_descriptor_pool = device.createDescriptorPoolUnique({
+        .maxSets = 1,
+        .poolSizeCount = 1,
+        .pPoolSizes = &pool_size,
+    });
+    const vk::DescriptorSetLayout set_layout = *overlay_descriptor_layout;
+    overlay_descriptor_set = device.allocateDescriptorSets({
+        .descriptorPool = *overlay_descriptor_pool,
+        .descriptorSetCount = 1,
+        .pSetLayouts = &set_layout,
+    })[0];
+
+    const vk::DescriptorImageInfo image_desc = {
+        .sampler = overlay_font_sampler,
+        .imageView = overlay_font_view,
+        .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+    };
+    const vk::WriteDescriptorSet write = {
+        .dstSet = overlay_descriptor_set,
+        .dstBinding = 0,
+        .dstArrayElement = 0,
+        .descriptorCount = 1,
+        .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+        .pImageInfo = &image_desc,
+    };
+    device.updateDescriptorSets(write, {});
+}
+
 void RendererVulkan::BuildLayouts() {
     const vk::PushConstantRange push_range = {
         .stageFlags = vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
@@ -499,6 +836,22 @@ void RendererVulkan::BuildLayouts() {
 
     const vk::PipelineLayoutCreateInfo cursor_layout_info = {};
     cursor_pipeline_layout = instance.GetDevice().createPipelineLayoutUnique(cursor_layout_info);
+
+    // The overlay samples the font atlas and takes a per-batch tint via push constant.
+    const vk::PushConstantRange overlay_push_range = {
+        .stageFlags = vk::ShaderStageFlagBits::eFragment,
+        .offset = 0,
+        .size = sizeof(float) * 4,
+    };
+    const vk::DescriptorSetLayout overlay_set_layout = *overlay_descriptor_layout;
+    const vk::PipelineLayoutCreateInfo overlay_layout_info = {
+        .setLayoutCount = 1,
+        .pSetLayouts = &overlay_set_layout,
+        .pushConstantRangeCount = 1,
+        .pPushConstantRanges = &overlay_push_range,
+    };
+    overlay_pipeline_layout =
+        instance.GetDevice().createPipelineLayoutUnique(overlay_layout_info);
 }
 
 void RendererVulkan::BuildPipelines() {
@@ -771,11 +1124,145 @@ void RendererVulkan::BuildPipelines() {
         ASSERT_MSG(result == vk::Result::eSuccess, "Unable to build cursor pipeline");
         cursor_pipeline = pipeline;
     }
+
+    // Build the FPS overlay pipeline.
+    {
+        const vk::VertexInputBindingDescription overlay_binding = {
+            .binding = 0,
+            .stride = sizeof(float) * 4,
+            .inputRate = vk::VertexInputRate::eVertex,
+        };
+
+        const std::array overlay_attributes = {
+            vk::VertexInputAttributeDescription{
+                .location = 0,
+                .binding = 0,
+                .format = vk::Format::eR32G32Sfloat,
+                .offset = 0,
+            },
+            vk::VertexInputAttributeDescription{
+                .location = 1,
+                .binding = 0,
+                .format = vk::Format::eR32G32Sfloat,
+                .offset = sizeof(float) * 2,
+            },
+        };
+
+        const vk::PipelineVertexInputStateCreateInfo overlay_vertex_input = {
+            .vertexBindingDescriptionCount = 1,
+            .pVertexBindingDescriptions = &overlay_binding,
+            .vertexAttributeDescriptionCount = static_cast<u32>(overlay_attributes.size()),
+            .pVertexAttributeDescriptions = overlay_attributes.data(),
+        };
+
+        const vk::PipelineInputAssemblyStateCreateInfo overlay_input_assembly = {
+            .topology = vk::PrimitiveTopology::eTriangleList,
+            .primitiveRestartEnable = false,
+        };
+
+        const vk::PipelineRasterizationStateCreateInfo overlay_raster = {
+            .depthClampEnable = false,
+            .rasterizerDiscardEnable = false,
+            .cullMode = vk::CullModeFlagBits::eNone,
+            .frontFace = vk::FrontFace::eClockwise,
+            .depthBiasEnable = false,
+            .lineWidth = 1.0f,
+        };
+
+        const vk::PipelineMultisampleStateCreateInfo overlay_multisample = {
+            .rasterizationSamples = vk::SampleCountFlagBits::e1,
+            .sampleShadingEnable = false,
+        };
+
+        const vk::PipelineColorBlendAttachmentState overlay_blend_attachment = {
+            .blendEnable = true,
+            .srcColorBlendFactor = vk::BlendFactor::eSrcAlpha,
+            .dstColorBlendFactor = vk::BlendFactor::eOneMinusSrcAlpha,
+            .colorBlendOp = vk::BlendOp::eAdd,
+            .srcAlphaBlendFactor = vk::BlendFactor::eOne,
+            .dstAlphaBlendFactor = vk::BlendFactor::eOneMinusSrcAlpha,
+            .alphaBlendOp = vk::BlendOp::eAdd,
+            .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+                              vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA,
+        };
+
+        const vk::PipelineColorBlendStateCreateInfo overlay_color_blending = {
+            .logicOpEnable = false,
+            .attachmentCount = 1,
+            .pAttachments = &overlay_blend_attachment,
+        };
+
+        const vk::Viewport overlay_placeholder_vp = {0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f};
+        const vk::Rect2D overlay_placeholder_sc = {{0, 0}, {1, 1}};
+        const vk::PipelineViewportStateCreateInfo overlay_viewport = {
+            .viewportCount = 1,
+            .pViewports = &overlay_placeholder_vp,
+            .scissorCount = 1,
+            .pScissors = &overlay_placeholder_sc,
+        };
+
+        const std::array overlay_dynamic_states = {
+            vk::DynamicState::eViewport,
+            vk::DynamicState::eScissor,
+        };
+
+        const vk::PipelineDynamicStateCreateInfo overlay_dynamic = {
+            .dynamicStateCount = static_cast<u32>(overlay_dynamic_states.size()),
+            .pDynamicStates = overlay_dynamic_states.data(),
+        };
+
+        const vk::PipelineDepthStencilStateCreateInfo overlay_depth = {
+            .depthTestEnable = false,
+            .depthWriteEnable = false,
+            .depthCompareOp = vk::CompareOp::eAlways,
+            .depthBoundsTestEnable = false,
+            .stencilTestEnable = false,
+        };
+
+        const std::array overlay_shader_stages = {
+            vk::PipelineShaderStageCreateInfo{
+                .stage = vk::ShaderStageFlagBits::eVertex,
+                .module = overlay_vertex_shader,
+                .pName = "main",
+            },
+            vk::PipelineShaderStageCreateInfo{
+                .stage = vk::ShaderStageFlagBits::eFragment,
+                .module = overlay_fragment_shader,
+                .pName = "main",
+            },
+        };
+
+        const vk::GraphicsPipelineCreateInfo overlay_pipeline_info = {
+            .stageCount = static_cast<u32>(overlay_shader_stages.size()),
+            .pStages = overlay_shader_stages.data(),
+            .pVertexInputState = &overlay_vertex_input,
+            .pInputAssemblyState = &overlay_input_assembly,
+            .pViewportState = &overlay_viewport,
+            .pRasterizationState = &overlay_raster,
+            .pMultisampleState = &overlay_multisample,
+            .pDepthStencilState = &overlay_depth,
+            .pColorBlendState = &overlay_color_blending,
+            .pDynamicState = &overlay_dynamic,
+            .layout = *overlay_pipeline_layout,
+            .renderPass = main_present_window.Renderpass(),
+        };
+
+        const auto [result, pipeline] =
+            instance.GetDevice().createGraphicsPipeline({}, overlay_pipeline_info);
+        ASSERT_MSG(result == vk::Result::eSuccess, "Unable to build overlay pipeline");
+        overlay_pipeline = pipeline;
+    }
 }
 
 void RendererVulkan::ConfigureFramebufferTexture(TextureInfo& texture,
                                                  const Pica::FramebufferConfig& framebuffer) {
     vk::Device device = instance.GetDevice();
+    if (texture.image || texture.image_view) {
+        // Queued frames still sample the old texture, so it cannot be freed until they are off the
+        // GPU. PresentWindow::RecreateFrame does the same for the same reason.
+        main_present_window.WaitPresent();
+        scheduler.Finish();
+    }
     if (texture.image_view) {
         device.destroyImageView(texture.image_view);
     }
@@ -1114,8 +1601,7 @@ void RendererVulkan::DrawTopScreen(const Layout::FramebufferLayout& layout,
     const float top_screen_width = static_cast<float>(top_screen.GetWidth());
     const float top_screen_height = static_cast<float>(top_screen.GetHeight());
 
-    const auto orientation = layout.is_rotated ? Layout::DisplayOrientation::Landscape
-                                               : Layout::DisplayOrientation::Portrait;
+    const auto orientation = layout.GetOrientation();
     switch (layout.render_3d_mode) {
     case Settings::StereoRenderOption::Off: {
         const int eye = static_cast<int>(Settings::values.mono_render_option.GetValue());
@@ -1144,8 +1630,7 @@ void RendererVulkan::DrawTopScreen(const Layout::FramebufferLayout& layout,
                          top_screen_height, orientation);
         draw_info.layer = 1;
         DrawSingleScreen(
-            rightside,
-            static_cast<float>(layout.cardboard.top_screen_right_eye + (layout.width / 2)),
+            rightside, top_screen_left - 2.0f * layout.cardboard.user_x_shift + (layout.width / 2),
             top_screen_top, top_screen_width, top_screen_height, orientation);
         break;
     }
@@ -1170,8 +1655,7 @@ void RendererVulkan::DrawBottomScreen(const Layout::FramebufferLayout& layout,
     const float bottom_screen_width = static_cast<float>(bottom_screen.GetWidth());
     const float bottom_screen_height = static_cast<float>(bottom_screen.GetHeight());
 
-    const auto orientation = layout.is_rotated ? Layout::DisplayOrientation::Landscape
-                                               : Layout::DisplayOrientation::Portrait;
+    const auto orientation = layout.GetOrientation();
 
     switch (layout.render_3d_mode) {
     case Settings::StereoRenderOption::Off: {
@@ -1203,7 +1687,7 @@ void RendererVulkan::DrawBottomScreen(const Layout::FramebufferLayout& layout,
                          bottom_screen_height, orientation);
         draw_info.layer = 1;
         DrawSingleScreen(
-            2, static_cast<float>(layout.cardboard.bottom_screen_right_eye + (layout.width / 2)),
+            2, bottom_screen_left - 2.0f * layout.cardboard.user_x_shift + (layout.width / 2),
             bottom_screen_top, bottom_screen_width, bottom_screen_height, orientation);
         break;
     }
@@ -1218,7 +1702,7 @@ void RendererVulkan::DrawBottomScreen(const Layout::FramebufferLayout& layout,
 }
 
 void RendererVulkan::DrawScreens(Frame* frame, const Layout::FramebufferLayout& source_layout,
-                                 bool flipped) {
+                                 const Layout::FramebufferLayout& overlay_layout, bool flipped) {
     auto layout=source_layout;
 #ifdef ENABLE_MM3D_PRESENTATION
     // Private replay attachments become shader inputs only at composition.
@@ -1243,6 +1727,17 @@ void RendererVulkan::DrawScreens(Frame* frame, const Layout::FramebufferLayout& 
     if (settings.shader_update_requested.exchange(false)) {
         ReloadPipeline(layout.render_3d_mode);
     }
+
+    // Build overlay geometry before the present render pass opens otherwise a flush
+    // can happen mid build causing a crash.
+    renderpass_cache.EndRendering();
+#ifdef ENABLE_LSFG
+    frame->overlay_offset = 0;
+#endif
+    OverlayDraw fps_overlay = PrepareFpsOverlay(overlay_layout, frame);
+    OverlayDraw shader_notice = PrepareShaderNotice(overlay_layout, frame);
+    OverlayDraw toast = PrepareToast(overlay_layout, frame);
+    OverlayDraw quick_menu = PrepareQuickMenu(overlay_layout, frame);
 
     PrepareDraw(frame, layout);
 
@@ -1413,6 +1908,21 @@ void RendererVulkan::DrawScreens(Frame* frame, const Layout::FramebufferLayout& 
 #endif
     DrawCursor(layout);
 
+#ifdef ENABLE_LSFG
+    if (frame->overlays_deferred) {
+        frame->overlays[0] = std::move(fps_overlay);
+        frame->overlays[1] = std::move(shader_notice);
+        frame->overlays[2] = std::move(toast);
+        frame->overlays[3] = std::move(quick_menu);
+    } else
+#endif
+    {
+        RecordOverlay(std::move(fps_overlay));
+        RecordOverlay(std::move(shader_notice));
+        RecordOverlay(std::move(toast));
+        RecordOverlay(std::move(quick_menu));
+    }
+
     scheduler.Record([](vk::CommandBuffer cmdbuf) { cmdbuf.endRenderPass(); });
 }
 
@@ -1425,54 +1935,639 @@ void RendererVulkan::DrawCursor(const Layout::FramebufferLayout& layout) {
     const float buf_w = static_cast<float>(layout.width);
     const float buf_h = static_cast<float>(layout.height);
 
-    // Convert from bottom-screen-local to layout-absolute, then to NDC
-    const float abs_x = layout.bottom_screen.left + cursor.projected_x;
     const float abs_y = layout.bottom_screen.top + cursor.projected_y;
-    const float cx = (abs_x / buf_w) * 2.0f - 1.0f;
     const float cy = (abs_y / buf_h) * 2.0f - 1.0f;
     const float ratio = static_cast<float>(layout.bottom_screen.GetHeight()) / 30.0f;
     const float rw = ratio / buf_w;
     const float rh = ratio / buf_h;
-
-    // Bottom screen bounds in NDC
-    const float bl = (layout.bottom_screen.left / buf_w) * 2.0f - 1.0f;
     const float bt = (layout.bottom_screen.top / buf_h) * 2.0f - 1.0f;
-    const float br = (layout.bottom_screen.right / buf_w) * 2.0f - 1.0f;
     const float bb = (layout.bottom_screen.bottom / buf_h) * 2.0f - 1.0f;
 
-    // Crosshair geometry clamped to bottom screen bounds
-    const float vl = std::fmax(cx - rw / 5.0f, bl);
-    const float vr = std::fmin(cx + rw / 5.0f, br);
-    const float vt = std::fmax(cy - rh, bt);
-    const float vb = std::fmin(cy + rh, bb);
+    // One crosshair is 12 vertices. Labo VR gets a matching crosshair in the
+    // right-eye copy so the pointer sits at a comfortable binocular depth.
+    std::array<float, 48> vertices{};
+    std::size_t vertex_data_size = 0;
+    const auto append_crosshair = [&](float horizontal_offset) {
+        const float abs_x = layout.bottom_screen.left + cursor.projected_x + horizontal_offset;
+        const float cx = (abs_x / buf_w) * 2.0f - 1.0f;
+        const float bl = ((layout.bottom_screen.left + horizontal_offset) / buf_w) * 2.0f - 1.0f;
+        const float br = ((layout.bottom_screen.right + horizontal_offset) / buf_w) * 2.0f - 1.0f;
 
-    const float hl = std::fmax(cx - rw, bl);
-    const float hr = std::fmin(cx + rw, br);
-    const float ht = std::fmax(cy - rh / 5.0f, bt);
-    const float hb = std::fmin(cy + rh / 5.0f, bb);
+        const float vl = std::fmax(cx - rw / 5.0f, bl);
+        const float vr = std::fmin(cx + rw / 5.0f, br);
+        const float vt = std::fmax(cy - rh, bt);
+        const float vb = std::fmin(cy + rh, bb);
+        const float hl = std::fmax(cx - rw, bl);
+        const float hr = std::fmin(cx + rw, br);
+        const float ht = std::fmax(cy - rh / 5.0f, bt);
+        const float hb = std::fmin(cy + rh / 5.0f, bb);
 
-    // 12 vertices = 4 triangles (2 for vertical bar, 2 for horizontal bar)
-    // clang-format off
-    const float vertices[] = {
-        // Vertical bar
-        vl, vt,  vr, vt,  vr, vb,
-        vl, vt,  vr, vb,  vl, vb,
-        // Horizontal bar
-        hl, ht,  hr, ht,  hr, hb,
-        hl, ht,  hr, hb,  hl, hb,
+        const std::array<float, 24> crosshair{
+            vl, vt, vr, vt, vr, vb, vl, vt, vr, vb, vl, vb,
+            hl, ht, hr, ht, hr, hb, hl, ht, hr, hb, hl, hb,
+        };
+        std::copy(crosshair.begin(), crosshair.end(), vertices.begin() + vertex_data_size);
+        vertex_data_size += crosshair.size();
     };
-    // clang-format on
 
-    const u64 size = sizeof(vertices);
+    append_crosshair(0.0f);
+    if (layout.render_3d_mode == Settings::StereoRenderOption::CardboardVR) {
+        append_crosshair(layout.width / 2.0f - 2.0f * layout.cardboard.user_x_shift);
+    }
+
+    const u64 size = vertex_data_size * sizeof(float);
     auto [data, offset, invalidate] = vertex_buffer.Map(size, 16);
-    std::memcpy(data, vertices, size);
+    std::memcpy(data, vertices.data(), size);
     vertex_buffer.Commit(size);
 
-    scheduler.Record([this, offset = offset, pipeline = cursor_pipeline](vk::CommandBuffer cmdbuf) {
+    scheduler.Record([this, offset = offset, vertex_count = static_cast<u32>(vertex_data_size / 2),
+                      pipeline = cursor_pipeline](vk::CommandBuffer cmdbuf) {
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
         cmdbuf.bindVertexBuffers(0, vertex_buffer.Handle(), {0});
         const u32 first_vertex = static_cast<u32>(offset) / (sizeof(float) * 2);
-        cmdbuf.draw(12, 1, first_vertex, 0);
+        cmdbuf.draw(vertex_count, 1, first_vertex, 0);
+    });
+}
+
+namespace {
+struct OverlayCanvas {
+    float width;
+    float height;
+    u32 rotation; // Degrees clockwise.
+
+    // Font sizes key off the short edge so text keeps its size when the canvas turns.
+    float ShortEdge() const {
+        return std::min(width, height);
+    }
+};
+
+OverlayCanvas MakeOverlayCanvas(const Layout::FramebufferLayout& layout) {
+    const u32 rotation = VideoCore::GetOverlayRotation();
+    const bool upright = rotation == 90 || rotation == 270;
+    return {static_cast<float>(upright ? layout.height : layout.width),
+            static_cast<float>(upright ? layout.width : layout.height), rotation};
+}
+
+// Builds overlay geometry in canvas pixels.
+class OverlayBuilder {
+public:
+    OverlayBuilder(std::vector<float>& verts, const OverlayCanvas& canvas)
+        : verts{verts}, canvas{canvas} {
+        const bool upright = canvas.rotation == 90 || canvas.rotation == 270;
+        inv_w = 2.0f / (upright ? canvas.height : canvas.width);
+        inv_h = 2.0f / (upright ? canvas.width : canvas.height);
+    }
+
+    u32 VertexCount() const {
+        return static_cast<u32>(verts.size() / kFloatsPerVertex);
+    }
+
+    void AddRect(float x0, float y0, float x1, float y1) {
+        PushQuad(x0, y0, x1, y1, OverlayFont::kWhiteU, OverlayFont::kWhiteV, OverlayFont::kWhiteU,
+                 OverlayFont::kWhiteV);
+    }
+
+    // Width in output pixels that a string occupies.
+    static float Measure(std::string_view text, float scale) {
+        float width = 0.0f;
+        for (char c : text) {
+            width += OverlayFont::GlyphFor(c).xadvance * scale;
+        }
+        return width;
+    }
+
+    // Draws a string with its line box's top-left at (ox, oy).
+    void AddText(float ox, float oy, std::string_view text, float scale) {
+        float pen = ox;
+        for (char c : text) {
+            const OverlayFont::Glyph& g = OverlayFont::GlyphFor(c);
+            if (g.w > 0.0f && g.h > 0.0f) {
+                const float qx = pen + g.xoff * scale;
+                const float qy = oy + g.yoff * scale;
+                PushQuad(qx, qy, qx + g.w * scale, qy + g.h * scale, g.u0, g.v0, g.u1, g.v1);
+            }
+            pen += g.xadvance * scale;
+        }
+    }
+
+private:
+    static constexpr int kFloatsPerVertex = 4;
+
+    void PushQuad(float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1) {
+        const std::array<float, 2> tl = Project(x0, y0);
+        const std::array<float, 2> tr = Project(x1, y0);
+        const std::array<float, 2> br = Project(x1, y1);
+        const std::array<float, 2> bl = Project(x0, y1);
+        const auto push = [this](const std::array<float, 2>& p, float u, float v) {
+            verts.insert(verts.end(), {p[0], p[1], u, v});
+        };
+        push(tl, u0, v0);
+        push(tr, u1, v0);
+        push(br, u1, v1);
+        push(tl, u0, v0);
+        push(br, u1, v1);
+        push(bl, u0, v1);
+    }
+
+    // Canvas pixels to clip space.
+    std::array<float, 2> Project(float x, float y) const {
+        float px = x;
+        float py = y;
+        switch (canvas.rotation) {
+        case 90:
+            px = canvas.height - y;
+            py = x;
+            break;
+        case 180:
+            px = canvas.width - x;
+            py = canvas.height - y;
+            break;
+        case 270:
+            px = y;
+            py = canvas.width - x;
+            break;
+        default:
+            break;
+        }
+        return {px * inv_w - 1.0f, py * inv_h - 1.0f};
+    }
+
+    std::vector<float>& verts;
+    OverlayCanvas canvas;
+    float inv_w;
+    float inv_h;
+};
+} // namespace
+
+OverlayDraw RendererVulkan::PrepareFpsOverlay(const Layout::FramebufferLayout& layout,
+                                              Frame* frame) {
+    if (!Settings::values.show_fps.GetValue()) {
+        return {};
+    }
+
+    // Refresh the frame rate a couple of times a second so the reading stays legible.
+    const auto now = std::chrono::steady_clock::now();
+    if (overlay_last_update.time_since_epoch().count() == 0 ||
+        now - overlay_last_update >= std::chrono::milliseconds(500)) {
+#ifdef __SWITCH__
+        overlay_game_fps = static_cast<float>(system.GetLastPerfStats().game_fps);
+#else
+        overlay_game_fps = static_cast<float>(system.GetAndResetPerfStats().game_fps);
+#endif
+        overlay_last_update = now;
+    }
+
+    char text[16];
+    const int fps = std::clamp(static_cast<int>(std::lround(overlay_game_fps)), 0, 999);
+    std::snprintf(text, sizeof(text), "FPS %d", fps);
+
+    const OverlayCanvas canvas = MakeOverlayCanvas(layout);
+    const float w = canvas.width;
+    const float h = canvas.height;
+    if (w <= 0.0f || h <= 0.0f) {
+        return {};
+    }
+
+    // Font em size scaled to the output so the counter stays a consistent size everywhere.
+    const float em = std::max(14.0f, std::round(canvas.ShortEdge() / 32.0f));
+    const float scale = em / OverlayFont::kBakePixelHeight;
+    const float margin = std::round(em * 0.6f);
+    const float pad = std::round(em * 0.35f);
+
+    // A *tasteful* box around the menu.
+    float ink_top = OverlayFont::kAscent;
+    float ink_bottom = 0.0f;
+    for (const char* p = text; *p != '\0'; ++p) {
+        const OverlayFont::Glyph& g = OverlayFont::GlyphFor(*p);
+        if (g.h > 0.0f) {
+            ink_top = std::min(ink_top, g.yoff);
+            ink_bottom = std::max(ink_bottom, g.yoff + g.h);
+        }
+    }
+
+    std::vector<float> verts;
+    verts.reserve(256);
+    OverlayBuilder builder{verts, canvas};
+
+    const float text_w = OverlayBuilder::Measure(text, scale);
+
+    builder.AddRect(margin - pad, margin + ink_top * scale - pad, margin + text_w + pad,
+                    margin + ink_bottom * scale + pad);
+    const u32 box_vertices = builder.VertexCount();
+
+    builder.AddText(margin, margin, text, scale);
+    const u32 glyph_vertices = builder.VertexCount() - box_vertices;
+
+    constexpr std::array<float, 4> box_color = {0.0f, 0.0f, 0.0f, 0.55f};
+    constexpr std::array<float, 4> text_color = {0.53f, 1.0f, 0.53f, 1.0f};
+
+    OverlayDraw overlay;
+    if (!UploadOverlayVertices(frame, verts, overlay)) {
+        return {};
+    }
+    overlay.batches.push_back({box_color, 0, box_vertices});
+    if (glyph_vertices > 0) {
+        overlay.batches.push_back({text_color, box_vertices, glyph_vertices});
+    }
+    return overlay;
+}
+
+OverlayDraw RendererVulkan::PrepareShaderNotice(const Layout::FramebufferLayout& layout,
+                                                Frame* frame) {
+    if (!Settings::values.show_shader_compile_notice.GetValue()) {
+        return {};
+    }
+    const u32 pending = VideoCore::GetPendingShaderCompiles();
+    const auto now = std::chrono::steady_clock::now();
+    if (pending > 0) {
+        shader_notice_until = now + std::chrono::milliseconds(500);
+    }
+    if (now >= shader_notice_until) {
+        return {};
+    }
+
+    char text[32];
+    if (pending > 0) {
+        std::snprintf(text, sizeof(text), "Compiling shaders  %u", pending);
+    } else {
+        std::snprintf(text, sizeof(text), "Compiling shaders");
+    }
+
+    const OverlayCanvas canvas = MakeOverlayCanvas(layout);
+    const float w = canvas.width;
+    const float h = canvas.height;
+    if (w <= 0.0f || h <= 0.0f) {
+        return {};
+    }
+
+    const float em = std::max(14.0f, std::round(canvas.ShortEdge() / 32.0f));
+    const float scale = em / OverlayFont::kBakePixelHeight;
+    const float margin = std::round(em * 0.6f);
+    const float pad = std::round(em * 0.35f);
+
+    float ink_top = OverlayFont::kAscent;
+    float ink_bottom = 0.0f;
+    for (const char* p = text; *p != '\0'; ++p) {
+        const OverlayFont::Glyph& g = OverlayFont::GlyphFor(*p);
+        if (g.h > 0.0f) {
+            ink_top = std::min(ink_top, g.yoff);
+            ink_bottom = std::max(ink_bottom, g.yoff + g.h);
+        }
+    }
+
+    std::vector<float> verts;
+    verts.reserve(256);
+    OverlayBuilder builder{verts, canvas};
+
+    const float text_w = OverlayBuilder::Measure(text, scale);
+
+    // Anchor the box to the bottom-left so it stays clear of the FPS counter.
+    const float ox = margin;
+    const float oy = h - margin - pad - ink_bottom * scale;
+
+    builder.AddRect(ox - pad, oy + ink_top * scale - pad, ox + text_w + pad,
+                    oy + ink_bottom * scale + pad);
+    const u32 box_vertices = builder.VertexCount();
+
+    builder.AddText(ox, oy, text, scale);
+    const u32 glyph_vertices = builder.VertexCount() - box_vertices;
+
+    constexpr std::array<float, 4> box_color = {0.0f, 0.0f, 0.0f, 0.55f};
+    constexpr std::array<float, 4> text_color = {1.0f, 0.82f, 0.35f, 1.0f};
+
+    OverlayDraw overlay;
+    if (!UploadOverlayVertices(frame, verts, overlay)) {
+        return {};
+    }
+    overlay.batches.push_back({box_color, 0, box_vertices});
+    if (glyph_vertices > 0) {
+        overlay.batches.push_back({text_color, box_vertices, glyph_vertices});
+    }
+    return overlay;
+}
+
+OverlayDraw RendererVulkan::PrepareToast(const Layout::FramebufferLayout& layout, Frame* frame) {
+    const std::string text = VideoCore::GetOverlayToast();
+    if (text.empty()) {
+        return {};
+    }
+
+    const OverlayCanvas canvas = MakeOverlayCanvas(layout);
+    const float w = canvas.width;
+    const float h = canvas.height;
+    if (w <= 0.0f || h <= 0.0f) {
+        return {};
+    }
+
+    const float em = std::max(16.0f, std::round(canvas.ShortEdge() / 28.0f));
+    const float scale = em / OverlayFont::kBakePixelHeight;
+    const float margin = std::round(em * 1.2f);
+    const float pad = std::round(em * 0.45f);
+
+    float ink_top = OverlayFont::kAscent;
+    float ink_bottom = 0.0f;
+    for (const char c : text) {
+        const OverlayFont::Glyph& g = OverlayFont::GlyphFor(c);
+        if (g.h > 0.0f) {
+            ink_top = std::min(ink_top, g.yoff);
+            ink_bottom = std::max(ink_bottom, g.yoff + g.h);
+        }
+    }
+
+    std::vector<float> verts;
+    verts.reserve(512);
+    OverlayBuilder builder{verts, canvas};
+
+    const float text_w = OverlayBuilder::Measure(text, scale);
+
+    // Bottom centre, above the shader notice's row.
+    const float ox = std::round((w - text_w) / 2.0f);
+    const float oy = h - margin - pad - ink_bottom * scale;
+
+    builder.AddRect(ox - pad, oy + ink_top * scale - pad, ox + text_w + pad,
+                    oy + ink_bottom * scale + pad);
+    const u32 box_vertices = builder.VertexCount();
+
+    builder.AddText(ox, oy, text, scale);
+    const u32 glyph_vertices = builder.VertexCount() - box_vertices;
+
+    constexpr std::array<float, 4> box_color = {0.05f, 0.06f, 0.08f, 0.85f};
+    constexpr std::array<float, 4> text_color = {1.0f, 1.0f, 1.0f, 1.0f};
+
+    OverlayDraw overlay;
+    if (!UploadOverlayVertices(frame, verts, overlay)) {
+        return {};
+    }
+    overlay.batches.push_back({box_color, 0, box_vertices});
+    if (glyph_vertices > 0) {
+        overlay.batches.push_back({text_color, box_vertices, glyph_vertices});
+    }
+    return overlay;
+}
+
+OverlayDraw RendererVulkan::PrepareQuickMenu(const Layout::FramebufferLayout& layout,
+                                             Frame* frame) {
+    if (!VideoCore::IsOverlayMenuVisible()) {
+        return {};
+    }
+    const VideoCore::OverlayMenuState state = VideoCore::GetOverlayMenuState();
+    if (!state.visible) {
+        return {};
+    }
+
+    const OverlayCanvas canvas = MakeOverlayCanvas(layout);
+    const float w = canvas.width;
+    const float h = canvas.height;
+    if (w <= 0.0f || h <= 0.0f) {
+        return {};
+    }
+
+    std::vector<float> verts;
+    verts.reserve(2048);
+    OverlayBuilder builder{verts, canvas};
+
+    // Font em size scaled to the output so the menu is a consistent size everywhere.
+    const float em = std::max(18.0f, std::round(canvas.ShortEdge() / 26.0f));
+    const float title_em = std::round(em * 1.18f);
+    const float scale = em / OverlayFont::kBakePixelHeight;
+    const float title_scale = title_em / OverlayFont::kBakePixelHeight;
+    const float line_h = OverlayFont::kLineHeight * scale;
+    const float title_line_h = OverlayFont::kLineHeight * title_scale;
+    const float row_h = std::round(line_h * 1.5f);
+    const float footer_h = line_h;
+    const float pad = std::round(em * 0.9f);
+    const float sep_gap = std::round(row_h * 0.4f);
+    const float col_gap = em * 1.4f;
+
+    // Size the panel to its contents and centre it.
+    float max_row_w = 0.0f;
+    for (const auto& item : state.items) {
+        float rw = OverlayBuilder::Measure(item.label, scale);
+        if (!item.value.empty()) {
+            rw += col_gap + OverlayBuilder::Measure(item.value, scale);
+        }
+        max_row_w = std::max(max_row_w, rw);
+    }
+    const int n = static_cast<int>(state.items.size());
+    const float inner_w = std::max({max_row_w, OverlayBuilder::Measure(state.title, title_scale),
+                                    OverlayBuilder::Measure(state.hint, scale)});
+    const float panel_w = std::clamp(inner_w + 2.0f * pad, 0.35f * w, 0.92f * w);
+    const float panel_h =
+        pad + title_line_h + sep_gap + static_cast<float>(n) * row_h + sep_gap + footer_h + pad;
+    const float panel_x0 = std::round((w - panel_w) / 2.0f);
+    const float panel_y0 = std::round((h - panel_h) / 2.0f);
+    const float panel_x1 = panel_x0 + panel_w;
+    const float panel_y1 = panel_y0 + panel_h;
+
+    std::vector<OverlayDraw::Batch> batches;
+    const auto emit = [&](const std::array<float, 4>& color, u32 start) {
+        const u32 count = builder.VertexCount() - start;
+        if (count > 0) {
+            batches.push_back({color, start, count});
+        }
+    };
+
+    constexpr std::array<float, 4> c_dim = {0.0f, 0.0f, 0.0f, 0.55f};
+    constexpr std::array<float, 4> c_panel = {0.10f, 0.11f, 0.14f, 0.96f};
+    constexpr std::array<float, 4> c_accent = {0.30f, 0.34f, 0.45f, 0.9f};
+    constexpr std::array<float, 4> c_highlight = {0.20f, 0.45f, 0.85f, 0.9f};
+    constexpr std::array<float, 4> c_title = {1.0f, 1.0f, 1.0f, 1.0f};
+    constexpr std::array<float, 4> c_row = {0.82f, 0.85f, 0.92f, 1.0f};
+    constexpr std::array<float, 4> c_header = {0.55f, 0.62f, 0.80f, 1.0f};
+    constexpr std::array<float, 4> c_sel = {1.0f, 1.0f, 1.0f, 1.0f};
+    constexpr std::array<float, 4> c_footer = {0.60f, 0.63f, 0.72f, 1.0f};
+
+    // Dim the running game.
+    {
+        const u32 s = builder.VertexCount();
+        builder.AddRect(0.0f, 0.0f, w, h);
+        emit(c_dim, s);
+    }
+    {
+        const u32 s = builder.VertexCount();
+        builder.AddRect(panel_x0, panel_y0, panel_x1, panel_y1);
+        emit(c_panel, s);
+    }
+
+    // Walk down the panel building each section's vertical extents.
+    float pen_y = panel_y0 + pad;
+    const float title_x =
+        std::round(panel_x0 + (panel_w - OverlayBuilder::Measure(state.title, title_scale)) / 2.0f);
+    const float title_y = pen_y;
+    pen_y += title_line_h + sep_gap * 0.5f;
+    const float underline_y = std::round(pen_y);
+    pen_y += sep_gap * 0.5f;
+    const float rows_top = pen_y;
+    pen_y = rows_top + static_cast<float>(n) * row_h + sep_gap * 0.5f;
+    const float footer_line_y = std::round(pen_y);
+    pen_y += sep_gap * 0.5f;
+    const float footer_y = pen_y;
+
+    // Title underline and footer separator.
+    {
+        const u32 s = builder.VertexCount();
+        const float lx0 = panel_x0 + pad;
+        const float lx1 = panel_x1 - pad;
+        const float th = std::max(1.0f, std::round(em / 12.0f));
+        builder.AddRect(lx0, underline_y, lx1, underline_y + th);
+        builder.AddRect(lx0, footer_line_y, lx1, footer_line_y + th);
+        emit(c_accent, s);
+    }
+
+    const bool has_selection = n > 0 && state.selected >= 0 && state.selected < n &&
+                               !state.items[state.selected].is_header;
+
+    // Highlight bar behind the selected row.
+    if (has_selection) {
+        const u32 s = builder.VertexCount();
+        const float top = rows_top + static_cast<float>(state.selected) * row_h;
+        const float inset = std::round(row_h * 0.08f);
+        builder.AddRect(panel_x0 + pad * 0.5f, top + inset, panel_x1 - pad * 0.5f,
+                        top + row_h - inset);
+        emit(c_highlight, s);
+    }
+
+    // Title.
+    {
+        const u32 s = builder.VertexCount();
+        builder.AddText(title_x, title_y, state.title, title_scale);
+        emit(c_title, s);
+    }
+
+    const auto add_row = [&](int i) {
+        const auto& item = state.items[i];
+        const float top = rows_top + static_cast<float>(i) * row_h;
+        const float ty = std::round(top + (row_h - line_h) / 2.0f);
+        builder.AddText(panel_x0 + pad, ty, item.label, scale);
+        if (!item.value.empty()) {
+            const float vx = panel_x1 - pad - OverlayBuilder::Measure(item.value, scale);
+            builder.AddText(vx, ty, item.value, scale);
+        }
+    };
+
+    // Draw non-selected rows, then the selected row brighter on top of its highlight.
+    {
+        const u32 s = builder.VertexCount();
+        for (int i = 0; i < n; ++i) {
+            if (i != state.selected && !state.items[i].is_header) {
+                add_row(i);
+            }
+        }
+        emit(c_row, s);
+    }
+
+    {
+        const u32 s = builder.VertexCount();
+        for (int i = 0; i < n; ++i) {
+            if (!state.items[i].is_header) {
+                continue;
+            }
+            add_row(i);
+            const float top = rows_top + static_cast<float>(i) * row_h;
+            const float rule_x0 = panel_x0 + pad +
+                                  OverlayBuilder::Measure(state.items[i].label, scale) + em * 0.6f;
+            const float rule_x1 = panel_x1 - pad;
+            const float rule_y = std::round(top + row_h / 2.0f);
+            if (rule_x1 > rule_x0) {
+                builder.AddRect(rule_x0, rule_y, rule_x1,
+                                rule_y + std::max(1.0f, std::round(em / 16.0f)));
+            }
+        }
+        emit(c_header, s);
+    }
+    if (has_selection) {
+        const u32 s = builder.VertexCount();
+        add_row(state.selected);
+        emit(c_sel, s);
+    }
+
+    // Footer hint.
+    if (!state.hint.empty()) {
+        const u32 s = builder.VertexCount();
+        const float fx =
+            std::round(panel_x0 + (panel_w - OverlayBuilder::Measure(state.hint, scale)) / 2.0f);
+        builder.AddText(fx, footer_y, state.hint, scale);
+        emit(c_footer, s);
+    }
+
+    if (batches.empty()) {
+        return {};
+    }
+
+    OverlayDraw overlay;
+    if (!UploadOverlayVertices(frame, verts, overlay)) {
+        return {};
+    }
+    overlay.batches = std::move(batches);
+    return overlay;
+}
+
+bool RendererVulkan::UploadOverlayVertices(Frame* frame, const std::vector<float>& verts,
+                                           OverlayDraw& overlay) {
+    const u64 size = verts.size() * sizeof(float);
+    if (size == 0) {
+        return false;
+    }
+
+#ifdef ENABLE_LSFG
+    if (frame->overlays_deferred) {
+        const u64 offset = Common::AlignUp(frame->overlay_offset, 16);
+        if (!frame->overlay_data || offset + size > kOverlayBufferSize) {
+            return false;
+        }
+        std::memcpy(frame->overlay_data + offset, verts.data(), size);
+        frame->overlay_offset = offset + size;
+        overlay.base_vertex = static_cast<u32>(offset / (sizeof(float) * 4));
+        return true;
+    }
+#endif
+
+    auto [data, offset, invalidate] = overlay_vertex_buffer.Map(size, 16);
+    std::memcpy(data, verts.data(), size);
+    overlay_vertex_buffer.Commit(size);
+    overlay.base_vertex = static_cast<u32>(offset) / (sizeof(float) * 4);
+    return true;
+}
+
+#ifdef ENABLE_LSFG
+void RendererVulkan::RecordOverlays(vk::CommandBuffer cmdbuf, vk::Buffer vertex_buffer,
+                                    std::span<const OverlayDraw> overlays) {
+    bool bound = false;
+    for (const OverlayDraw& overlay : overlays) {
+        if (overlay.batches.empty()) {
+            continue;
+        }
+        if (!bound) {
+            cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, overlay_pipeline);
+            cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *overlay_pipeline_layout, 0,
+                                      overlay_descriptor_set, {});
+            cmdbuf.bindVertexBuffers(0, vertex_buffer, {0});
+            bound = true;
+        }
+        for (const auto& b : overlay.batches) {
+            cmdbuf.pushConstants(*overlay_pipeline_layout, vk::ShaderStageFlagBits::eFragment, 0,
+                                 static_cast<u32>(b.color.size() * sizeof(float)), b.color.data());
+            cmdbuf.draw(b.count, 1, overlay.base_vertex + b.first, 0);
+        }
+    }
+}
+#endif
+
+void RendererVulkan::RecordOverlay(OverlayDraw overlay) {
+    if (overlay.batches.empty()) {
+        return;
+    }
+    scheduler.Record([this, base_vertex = overlay.base_vertex,
+                      batches = std::move(overlay.batches)](vk::CommandBuffer cmdbuf) {
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, overlay_pipeline);
+        cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *overlay_pipeline_layout, 0,
+                                  overlay_descriptor_set, {});
+        cmdbuf.bindVertexBuffers(0, overlay_vertex_buffer.Handle(), {0});
+        for (const auto& b : batches) {
+            cmdbuf.pushConstants(*overlay_pipeline_layout, vk::ShaderStageFlagBits::eFragment, 0,
+                                 static_cast<u32>(b.color.size() * sizeof(float)), b.color.data());
+            cmdbuf.draw(b.count, 1, base_vertex + b.first, 0);
+        }
     });
 }
 
@@ -1717,7 +2812,7 @@ void RendererVulkan::RenderScreenshotWithStagingCopy() {
     Frame frame{};
     main_present_window.RecreateFrame(&frame, width, height);
 
-    DrawScreens(&frame, layout, false);
+    DrawScreens(&frame, layout, layout, false);
 
     scheduler.Record(
         [width, height, source_image = frame.image, staging_buffer](vk::CommandBuffer cmdbuf) {
@@ -1899,7 +2994,7 @@ bool RendererVulkan::TryRenderScreenshotWithHostMemory() {
     Frame frame{};
     main_present_window.RecreateFrame(&frame, width, height);
 
-    DrawScreens(&frame, layout, false);
+    DrawScreens(&frame, layout, layout, false);
 
     scheduler.Record([buffer_image_copy, source_image = frame.image,
                       imported_buffer = imported_buffer.get()](vk::CommandBuffer cmdbuf) {

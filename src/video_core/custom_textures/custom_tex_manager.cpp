@@ -4,6 +4,7 @@
 
 #include <json.hpp>
 #include "common/file_util.h"
+#include "common/horizon_thread.h"
 #include "common/literals.h"
 #include "common/memory_detect.h"
 #include "common/microprofile.h"
@@ -12,8 +13,6 @@
 #include "common/texture.h"
 #include "core/core.h"
 #include "core/frontend/image_interface.h"
-#include "core/hle/kernel/kernel.h"
-#include "core/hle/kernel/process.h"
 #include "video_core/custom_textures/custom_tex_manager.h"
 #include "video_core/rasterizer_cache/surface_params.h"
 #include "video_core/rasterizer_cache/utils.h"
@@ -26,6 +25,9 @@ MICROPROFILE_DEFINE(CustomTexManager_TickFrame, "CustomTexManager", "TickFrame",
                     MP_RGB(54, 16, 32));
 
 constexpr std::size_t MAX_UPLOADS_PER_TICK = 8;
+
+// A resident custom texture costs roughly its decoded size twice.
+constexpr u64 CUSTOM_TEX_MEM_FACTOR = 2;
 
 using namespace Common::Literals;
 
@@ -55,7 +57,7 @@ MapType MakeMapType(std::string_view ext) {
 } // Anonymous namespace
 
 CustomTexManager::CustomTexManager(Core::System& system_)
-    : system{system_}, image_interface{*system.GetImageInterface()},
+    : image_interface{*system_.GetImageInterface()},
       async_custom_loading{Settings::values.async_custom_loading.GetValue()} {}
 
 CustomTexManager::~CustomTexManager() = default;
@@ -92,8 +94,8 @@ void CustomTexManager::FindCustomTextures() {
     if (!workers) {
         CreateWorkers();
     }
+    ComputeMemoryBudget();
 
-    const u64 title_id = system.Kernel().GetCurrentProcess()->codeset->program_id;
     const auto textures = GetTextures(title_id);
     if (!ReadConfig(title_id)) {
         use_new_hash = false;
@@ -119,7 +121,12 @@ void CustomTexManager::FindCustomTextures() {
             material->AddMapTexture(texture);
         }
     }
+    has_materials = !material_map.empty();
     textures_loaded = true;
+    if (!has_materials) {
+        LOG_INFO(Render, "No custom textures found for title {:016X}",
+                 title_id);
+    }
 }
 
 bool CustomTexManager::ParseFilename(const FileUtil::FSTEntry& file, CustomTexture* texture) {
@@ -240,14 +247,13 @@ void CustomTexManager::PreloadTextures(const std::atomic_bool& stop_run,
 
 void CustomTexManager::DumpTexture(const SurfaceParams& params, u32 level, std::span<u8> data,
                                    u64 data_hash) {
-    const u64 program_id = system.Kernel().GetCurrentProcess()->codeset->program_id;
     const u32 data_size = static_cast<u32>(data.size());
     const u32 width = params.width;
     const u32 height = params.height;
     const PixelFormat format = params.pixel_format;
 
     std::string dump_path = fmt::format(
-        "{}textures/{:016X}/", FileUtil::GetUserPath(FileUtil::UserPath::DumpDir), program_id);
+        "{}textures/{:016X}/", FileUtil::GetUserPath(FileUtil::UserPath::DumpDir), title_id);
     if (!FileUtil::CreateFullPath(dump_path)) {
         LOG_ERROR(Render, "Unable to create {}", dump_path);
         return;
@@ -290,7 +296,7 @@ void CustomTexManager::DumpTexture(const SurfaceParams& params, u32 level, std::
 Material* CustomTexManager::GetMaterial(u64 data_hash) {
     const auto it = material_map.find(data_hash);
     if (it == material_map.end()) {
-        LOG_WARNING(Render, "Unable to find replacement for surface with hash {:016X}", data_hash);
+        LOG_DEBUG(Render, "Unable to find replacement for surface with hash {:016X}", data_hash);
         return nullptr;
     }
     return it->second.get();
@@ -298,12 +304,21 @@ Material* CustomTexManager::GetMaterial(u64 data_hash) {
 
 bool CustomTexManager::Decode(Material* material, std::function<bool()>&& upload) {
     if (!async_custom_loading) {
+        const bool was_unloaded = material->IsUnloaded();
         material->LoadFromDisk(flip_png_files);
+        if (was_unloaded) {
+            custom_tex_mem_usage.fetch_add(material->size * CUSTOM_TEX_MEM_FACTOR,
+                                           std::memory_order_relaxed);
+        }
         return upload();
     }
     if (material->IsUnloaded()) {
         material->state = DecodeState::Pending;
-        workers->QueueWork([material, this] { material->LoadFromDisk(flip_png_files); });
+        workers->QueueWork([material, this] {
+            material->LoadFromDisk(flip_png_files);
+            custom_tex_mem_usage.fetch_add(material->size * CUSTOM_TEX_MEM_FACTOR,
+                                           std::memory_order_relaxed);
+        });
     }
     async_uploads.push_back({
         .material = material,
@@ -387,7 +402,22 @@ std::vector<FileUtil::FSTEntry> CustomTexManager::GetTextures(u64 title_id) {
 
 void CustomTexManager::CreateWorkers() {
     const std::size_t num_workers = std::max(std::thread::hardware_concurrency(), 2U) >> 1;
-    workers = std::make_unique<Common::ThreadWorker>(num_workers, "Custom textures");
+    workers.reset(
+        new Common::ThreadWorker{num_workers, "Custom textures", {}, {Common::Horizon::CoreFrontend}});
+}
+
+void CustomTexManager::ComputeMemoryBudget() {
+    // Prefer the Horizon process memory pool.
+    u64 sys_mem = Common::Horizon::GetTotalMemorySize();
+    if (sys_mem == 0) {
+        sys_mem = Common::GetMemInfo().total_physical_memory;
+    }
+
+    // Reserve headroom for the emulator core, GPU driver and guest RAM.
+    const u64 recommended_min_mem = 2_GiB;
+    max_custom_tex_mem = (sys_mem / 2 < recommended_min_mem) ? (sys_mem / 2)
+                                                             : (sys_mem - recommended_min_mem);
+    LOG_INFO(Render, "Custom texture memory budget: {} MiB", max_custom_tex_mem / 1_MiB);
 }
 
 } // namespace VideoCore

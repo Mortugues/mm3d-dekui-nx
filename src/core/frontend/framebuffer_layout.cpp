@@ -2,6 +2,7 @@
 // Licensed under GPLv2 or any later version
 // Refer to the license.txt file included.
 
+#include <algorithm>
 #include <cmath>
 
 #include "common/assert.h"
@@ -268,6 +269,94 @@ FramebufferLayout LargeFrameLayout(u32 width, u32 height, bool swapped, bool upr
     }
 }
 
+FramebufferLayout OverlayFrameLayout(u32 width, u32 height, bool swapped, bool upright,
+                                     u32 size_percent, Settings::SmallScreenPosition position,
+                                     u32 opacity_percent) {
+    ASSERT(width > 0);
+    ASSERT(height > 0);
+    if (upright) {
+        std::swap(width, height);
+    }
+    FramebufferLayout res{width, height, true, true, {}, {}, !upright};
+
+    const u32 large_width = swapped ? Core::kScreenBottomWidth : Core::kScreenTopWidth;
+    const u32 large_height = swapped ? Core::kScreenBottomHeight : Core::kScreenTopHeight;
+    const u32 small_width = swapped ? Core::kScreenTopWidth : Core::kScreenBottomWidth;
+    const u32 small_height = swapped ? Core::kScreenTopHeight : Core::kScreenBottomHeight;
+
+    const Common::Rectangle<u32> screen_window_area{0, 0, width, height};
+    Common::Rectangle<u32> large_screen{0, 0, large_width, large_height};
+
+    const auto aspect_ratio_setting = Settings::values.aspect_ratio.GetValue();
+    switch (aspect_ratio_setting) {
+    case Settings::AspectRatio::Default:
+        large_screen = MaxRectangle(screen_window_area, large_screen,
+                                    Settings::values.use_integer_scaling.GetValue());
+        break;
+    case Settings::AspectRatio::Stretch:
+        large_screen = MaxRectangle(screen_window_area,
+                                    static_cast<float>(height) / static_cast<float>(width));
+        break;
+    default:
+        large_screen = MaxRectangle(screen_window_area,
+                                    FramebufferLayout::GetAspectRatioValue(aspect_ratio_setting));
+        break;
+    }
+    large_screen = large_screen.TranslateX((width - large_screen.GetWidth()) / 2)
+                       .TranslateY((height - large_screen.GetHeight()) / 2);
+
+    const u32 overlay_width = large_screen.GetWidth() * size_percent / 100;
+    const u32 overlay_height = overlay_width * small_height / small_width;
+
+    u32 left;
+    switch (position) {
+    case Settings::SmallScreenPosition::TopLeft:
+    case Settings::SmallScreenPosition::MiddleLeft:
+    case Settings::SmallScreenPosition::BottomLeft:
+        left = large_screen.left;
+        break;
+    case Settings::SmallScreenPosition::AboveLarge:
+    case Settings::SmallScreenPosition::BelowLarge:
+        left = large_screen.left + (large_screen.GetWidth() - overlay_width) / 2;
+        break;
+    default:
+        left = large_screen.right - overlay_width;
+        break;
+    }
+
+    u32 top;
+    switch (position) {
+    case Settings::SmallScreenPosition::TopLeft:
+    case Settings::SmallScreenPosition::TopRight:
+    case Settings::SmallScreenPosition::AboveLarge:
+        top = large_screen.top;
+        break;
+    case Settings::SmallScreenPosition::MiddleLeft:
+    case Settings::SmallScreenPosition::MiddleRight:
+        top = large_screen.top + (large_screen.GetHeight() - overlay_height) / 2;
+        break;
+    default:
+        top = large_screen.bottom - overlay_height;
+        break;
+    }
+
+    const Common::Rectangle<u32> overlay_screen{left, top, left + overlay_width,
+                                                top + overlay_height};
+
+    res.top_screen = swapped ? overlay_screen : large_screen;
+    res.bottom_screen = swapped ? large_screen : overlay_screen;
+
+    // The overlaid screen is the one drawn second, so it is the one the renderer blends.
+    const float opacity = static_cast<float>(opacity_percent) / 100.0f;
+    (swapped ? res.top_opacity : res.bottom_opacity) = opacity;
+
+    if (upright) {
+        return reverseLayout(res);
+    } else {
+        return res;
+    }
+}
+
 FramebufferLayout HybridScreenLayout(u32 width, u32 height, bool swapped, bool upright) {
     ASSERT(width > 0);
     ASSERT(height > 0);
@@ -457,6 +546,27 @@ FramebufferLayout FrameLayoutFromResolutionScale(u32 res_scale, bool is_secondar
             break;
         }
 
+        case Settings::LayoutOption::TopScreenOnly:
+        case Settings::LayoutOption::BottomScreenOnly: {
+            // Dedicated single-screen layouts that always show the same screen, regardless of
+            // the swap_screen setting.
+            const bool swap_screens =
+                layout_option == Settings::LayoutOption::BottomScreenOnly;
+            if (swap_screens) {
+                width = Core::kScreenBottomWidth * res_scale;
+                height = Core::kScreenBottomHeight * res_scale;
+            } else {
+                width = Core::kScreenTopWidth * res_scale;
+                height = Core::kScreenTopHeight * res_scale;
+            }
+            if (Settings::values.upright_screen.GetValue()) {
+                std::swap(width, height);
+            }
+            layout = SingleFrameLayout(width, height, swap_screens,
+                                       Settings::values.upright_screen.GetValue());
+            break;
+        }
+
         case Settings::LayoutOption::LargeScreen: {
             const bool swapped = Settings::values.swap_screen.GetValue();
             const int largeWidth = swapped ? Core::kScreenBottomWidth : Core::kScreenTopWidth;
@@ -489,6 +599,21 @@ FramebufferLayout FrameLayoutFromResolutionScale(u32 res_scale, bool is_secondar
                                       Settings::values.small_screen_position.GetValue());
             break;
         }
+        case Settings::LayoutOption::OverlayScreen: {
+            const bool swapped = Settings::values.swap_screen.GetValue();
+            width = (swapped ? Core::kScreenBottomWidth : Core::kScreenTopWidth) * res_scale;
+            height = (swapped ? Core::kScreenBottomHeight : Core::kScreenTopHeight) * res_scale;
+
+            if (Settings::values.upright_screen.GetValue()) {
+                std::swap(width, height);
+            }
+            layout = OverlayFrameLayout(width, height, swapped,
+                                        Settings::values.upright_screen.GetValue(),
+                                        Settings::values.overlay_screen_size.GetValue(),
+                                        Settings::values.overlay_screen_position.GetValue(),
+                                        Settings::values.overlay_screen_opacity.GetValue());
+            break;
+        }
         case Settings::LayoutOption::SideScreen:
             width = (Core::kScreenTopWidth + Core::kScreenBottomWidth) * res_scale + gap;
             height = Core::kScreenTopHeight * res_scale;
@@ -498,7 +623,7 @@ FramebufferLayout FrameLayoutFromResolutionScale(u32 res_scale, bool is_secondar
             }
             layout = LargeFrameLayout(width, height, Settings::values.swap_screen.GetValue(),
                                       Settings::values.upright_screen.GetValue(), 1,
-                                      Settings::SmallScreenPosition::MiddleRight);
+                                      Settings::values.small_screen_position.GetValue());
             break;
         case Settings::LayoutOption::HybridScreen:
             height = Core::kScreenTopHeight * res_scale;
@@ -537,122 +662,120 @@ FramebufferLayout FrameLayoutFromResolutionScale(u32 res_scale, bool is_secondar
 }
 
 FramebufferLayout GetCardboardSettings(const FramebufferLayout& layout) {
-    u32 top_screen_left = 0;
-    u32 top_screen_top = 0;
-    u32 bottom_screen_left = 0;
-    u32 bottom_screen_top = 0;
-
-    u32 cardboard_screen_scale = Settings::values.cardboard_screen_size.GetValue();
-    u32 top_screen_width = ((layout.top_screen.GetWidth() / 2) * cardboard_screen_scale) / 100;
-    u32 top_screen_height = ((layout.top_screen.GetHeight() / 2) * cardboard_screen_scale) / 100;
-    u32 bottom_screen_width =
-        ((layout.bottom_screen.GetWidth() / 2) * cardboard_screen_scale) / 100;
-    u32 bottom_screen_height =
-        ((layout.bottom_screen.GetHeight() / 2) * cardboard_screen_scale) / 100;
-    const bool is_swapped = Settings::values.swap_screen.GetValue();
-    const bool is_portrait = layout.height > layout.width;
-
-    u32 cardboard_screen_width;
-    u32 cardboard_screen_height;
-    if (is_portrait) {
-        switch (Settings::values.portrait_layout_option.GetValue()) {
-        case Settings::PortraitLayoutOption::PortraitTopFullWidth:
-        case Settings::PortraitLayoutOption::PortraitOriginal:
-            cardboard_screen_width = top_screen_width;
-            cardboard_screen_height = top_screen_height + bottom_screen_height;
-            bottom_screen_left += (top_screen_width - bottom_screen_width) / 2;
-            if (is_swapped)
-                top_screen_top += bottom_screen_height;
-            else
-                bottom_screen_top += top_screen_height;
-            break;
-        default:
-            cardboard_screen_width = is_swapped ? bottom_screen_width : top_screen_width;
-            cardboard_screen_height = is_swapped ? bottom_screen_height : top_screen_height;
+    // Labo headsets divide the host panel into one viewport per eye. Scale the complete
+    // configured layout into a viewport instead of rebuilding a few selected layouts by hand.
+    Common::Rectangle<u32> content_bounds{};
+    bool have_content = false;
+    const auto include = [&](const Common::Rectangle<u32>& screen, bool enabled) {
+        if (!enabled) {
+            return;
         }
-    } else {
-        switch (Settings::values.layout_option.GetValue()) {
-        case Settings::LayoutOption::SideScreen:
-            cardboard_screen_width = top_screen_width + bottom_screen_width;
-            cardboard_screen_height = is_swapped ? bottom_screen_height : top_screen_height;
-            if (is_swapped)
-                top_screen_left += bottom_screen_width;
-            else
-                bottom_screen_left += top_screen_width;
-            break;
-
-        case Settings::LayoutOption::SingleScreen:
-        default:
-
-            cardboard_screen_width = is_swapped ? bottom_screen_width : top_screen_width;
-            cardboard_screen_height = is_swapped ? bottom_screen_height : top_screen_height;
-            break;
+        if (!have_content) {
+            content_bounds = screen;
+            have_content = true;
+            return;
         }
+        content_bounds.left = std::min(content_bounds.left, screen.left);
+        content_bounds.top = std::min(content_bounds.top, screen.top);
+        content_bounds.right = std::max(content_bounds.right, screen.right);
+        content_bounds.bottom = std::max(content_bounds.bottom, screen.bottom);
+    };
+    include(layout.top_screen, layout.top_screen_enabled);
+    include(layout.bottom_screen, layout.bottom_screen_enabled);
+    include(layout.additional_screen, layout.additional_screen_enabled);
+
+    if (!have_content || content_bounds.GetWidth() == 0 || content_bounds.GetHeight() == 0) {
+        return layout;
     }
-    s32 cardboard_max_x_shift = (layout.width / 2 - cardboard_screen_width) / 2;
-    s32 cardboard_user_x_shift =
-        (Settings::values.cardboard_x_shift.GetValue() * cardboard_max_x_shift) / 100;
-    s32 cardboard_max_y_shift = (layout.height - cardboard_screen_height) / 2;
-    s32 cardboard_user_y_shift =
-        (Settings::values.cardboard_y_shift.GetValue() * cardboard_max_y_shift) / 100;
 
-    // Center the screens and apply user Y shift
+    const u32 eye_width = layout.width / 2;
+    const u32 scale_percent =
+        std::clamp(Settings::values.cardboard_screen_size.GetValue(), 30u, 100u);
+    const float scale = static_cast<float>(scale_percent) / 200.0f;
+    const u32 content_width =
+        std::max(1u, static_cast<u32>(std::lround(content_bounds.GetWidth() * scale)));
+    const u32 content_height =
+        std::max(1u, static_cast<u32>(std::lround(content_bounds.GetHeight() * scale)));
+
+    const s32 centered_x =
+        std::max(0, (static_cast<s32>(eye_width) - static_cast<s32>(content_width)) / 2);
+    const s32 centered_y =
+        std::max(0, (static_cast<s32>(layout.height) - static_cast<s32>(content_height)) / 2);
+    const s32 horizontal_percent =
+        std::clamp(Settings::values.cardboard_x_shift.GetValue(), -100, 100);
+    const s32 vertical_percent =
+        std::clamp(Settings::values.cardboard_y_shift.GetValue(), -100, 100);
+    const s32 user_x_shift = horizontal_percent * centered_x / 100;
+    const s32 user_y_shift = vertical_percent * centered_y / 100;
+
+    const auto scale_x = [&](u32 x) {
+        return static_cast<s32>(
+            std::lround((static_cast<s64>(x) - static_cast<s64>(content_bounds.left)) * scale));
+    };
+    const auto scale_y = [&](u32 y) {
+        return static_cast<s32>(
+            std::lround((static_cast<s64>(y) - static_cast<s64>(content_bounds.top)) * scale));
+    };
+    const auto transform = [&](const Common::Rectangle<u32>& screen) {
+        const auto clamp_x = [&](s32 x) {
+            return static_cast<u32>(std::clamp(x, 0, static_cast<s32>(eye_width)));
+        };
+        const auto clamp_y = [&](s32 y) {
+            return static_cast<u32>(std::clamp(y, 0, static_cast<s32>(layout.height)));
+        };
+        return Common::Rectangle<u32>{
+            clamp_x(centered_x + user_x_shift + scale_x(screen.left)),
+            clamp_y(centered_y + user_y_shift + scale_y(screen.top)),
+            clamp_x(centered_x + user_x_shift + scale_x(screen.right)),
+            clamp_y(centered_y + user_y_shift + scale_y(screen.bottom)),
+        };
+    };
+
     FramebufferLayout new_layout = layout;
-    new_layout.top_screen.left = top_screen_left + cardboard_max_x_shift;
-    new_layout.top_screen.top = top_screen_top + cardboard_max_y_shift + cardboard_user_y_shift;
-    new_layout.bottom_screen.left = bottom_screen_left + cardboard_max_x_shift;
-    new_layout.bottom_screen.top =
-        bottom_screen_top + cardboard_max_y_shift + cardboard_user_y_shift;
+    new_layout.top_screen = transform(layout.top_screen);
+    new_layout.bottom_screen = transform(layout.bottom_screen);
+    if (layout.additional_screen_enabled) {
+        new_layout.additional_screen = transform(layout.additional_screen);
+    }
 
-    // Set the X coordinates for the right eye and apply user X shift
-    new_layout.cardboard.top_screen_right_eye = new_layout.top_screen.left - cardboard_user_x_shift;
-    new_layout.top_screen.left += cardboard_user_x_shift;
-    new_layout.cardboard.bottom_screen_right_eye =
-        new_layout.bottom_screen.left - cardboard_user_x_shift;
-    new_layout.bottom_screen.left += cardboard_user_x_shift;
-    new_layout.cardboard.user_x_shift = cardboard_user_x_shift;
-
-    // Update right/bottom instead of passing new variables for width/height
-    new_layout.top_screen.right = new_layout.top_screen.left + top_screen_width;
-    new_layout.top_screen.bottom = new_layout.top_screen.top + top_screen_height;
-    new_layout.bottom_screen.right = new_layout.bottom_screen.left + bottom_screen_width;
-    new_layout.bottom_screen.bottom = new_layout.bottom_screen.top + bottom_screen_height;
-
+    // The renderer adds half the panel width to these coordinates for the right eye. Mirroring the
+    // alignment shift moves both images toward/away from the corresponding fixed Labo lenses.
+    const auto right_eye_x = [&](u32 left) {
+        return static_cast<u32>(
+            std::clamp(static_cast<s32>(left) - 2 * user_x_shift, 0, static_cast<s32>(eye_width)));
+    };
+    new_layout.cardboard.top_screen_right_eye = right_eye_x(new_layout.top_screen.left);
+    new_layout.cardboard.bottom_screen_right_eye = right_eye_x(new_layout.bottom_screen.left);
+    new_layout.cardboard.user_x_shift = user_x_shift;
     return new_layout;
 }
 
 FramebufferLayout reverseLayout(FramebufferLayout layout) {
+    const bool flipped = Settings::values.upright_screen_flipped.GetValue();
     std::swap(layout.height, layout.width);
-    u32 oldLeft, oldRight, oldTop, oldBottom;
 
-    oldLeft = layout.top_screen.left;
-    oldRight = layout.top_screen.right;
-    oldTop = layout.top_screen.top;
-    oldBottom = layout.top_screen.bottom;
-    layout.top_screen.left = oldTop;
-    layout.top_screen.right = oldBottom;
-    layout.top_screen.top = layout.height - oldRight;
-    layout.top_screen.bottom = layout.height - oldLeft;
+    const auto rotate = [&layout, flipped](Common::Rectangle<u32>& rect) {
+        const Common::Rectangle<u32> old = rect;
+        if (flipped) {
+            rect.left = layout.width - old.bottom;
+            rect.right = layout.width - old.top;
+            rect.top = old.left;
+            rect.bottom = old.right;
+        } else {
+            rect.left = old.top;
+            rect.right = old.bottom;
+            rect.top = layout.height - old.right;
+            rect.bottom = layout.height - old.left;
+        }
+    };
 
-    oldLeft = layout.bottom_screen.left;
-    oldRight = layout.bottom_screen.right;
-    oldTop = layout.bottom_screen.top;
-    oldBottom = layout.bottom_screen.bottom;
-    layout.bottom_screen.left = oldTop;
-    layout.bottom_screen.right = oldBottom;
-    layout.bottom_screen.top = layout.height - oldRight;
-    layout.bottom_screen.bottom = layout.height - oldLeft;
-
+    rotate(layout.top_screen);
+    rotate(layout.bottom_screen);
     if (layout.additional_screen_enabled) {
-        oldLeft = layout.additional_screen.left;
-        oldRight = layout.additional_screen.right;
-        oldTop = layout.additional_screen.top;
-        oldBottom = layout.additional_screen.bottom;
-        layout.additional_screen.left = oldTop;
-        layout.additional_screen.right = oldBottom;
-        layout.additional_screen.top = layout.height - oldRight;
-        layout.additional_screen.bottom = layout.height - oldLeft;
+        rotate(layout.additional_screen);
     }
+
+    layout.is_upright_flipped = flipped;
     return layout;
 }
 
@@ -672,6 +795,14 @@ std::pair<unsigned, unsigned> GetMinimumSizeFromLayout(Settings::LayoutOption la
     case Settings::LayoutOption::SeparateWindows:
 #endif
         min_width = Settings::values.swap_screen ? Core::kScreenBottomWidth : Core::kScreenTopWidth;
+        min_height = Core::kScreenBottomHeight;
+        break;
+    case Settings::LayoutOption::TopScreenOnly:
+        min_width = Core::kScreenTopWidth;
+        min_height = Core::kScreenTopHeight;
+        break;
+    case Settings::LayoutOption::BottomScreenOnly:
+        min_width = Core::kScreenBottomWidth;
         min_height = Core::kScreenBottomHeight;
         break;
     case Settings::LayoutOption::LargeScreen: {
@@ -702,6 +833,12 @@ std::pair<unsigned, unsigned> GetMinimumSizeFromLayout(Settings::LayoutOption la
         min_width = Core::kScreenTopWidth + Core::kScreenBottomWidth;
         min_height = Core::kScreenBottomHeight;
         break;
+    case Settings::LayoutOption::OverlayScreen: {
+        const bool swapped = Settings::values.swap_screen.GetValue();
+        min_width = swapped ? Core::kScreenBottomWidth : Core::kScreenTopWidth;
+        min_height = swapped ? Core::kScreenBottomHeight : Core::kScreenTopHeight;
+        break;
+    }
     case Settings::LayoutOption::Default:
     default:
         min_width = Core::kScreenTopWidth;

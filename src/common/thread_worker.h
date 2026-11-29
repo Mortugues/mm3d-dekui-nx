@@ -6,19 +6,31 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <type_traits>
 #include <vector>
 #include <queue>
 
+#include "common/horizon_thread.h"
 #include "common/polyfill_thread.h"
 #include "common/thread.h"
 #include "common/unique_function.h"
 
 namespace Common {
+
+namespace detail {
+using ThreadWorkerStopFn = void (*)(void*);
+
+void RegisterThreadWorker(void* worker, ThreadWorkerStopFn stop);
+void UnregisterThreadWorker(void* worker);
+} // namespace detail
+
+void StopAllThreadWorkers();
 
 template <class StateType = void>
 class StatefulThreadWorker {
@@ -36,11 +48,28 @@ class StatefulThreadWorker {
         std::conditional_t<with_state, std::function<StateType(std::size_t)>, DummyCallable>;
 
 public:
+    // Round-robin threads across cores rather than assigning to the first available core.
     explicit StatefulThreadWorker(std::size_t num_workers, std::string_view name,
-                                  StateMaker func = {})
+                                  StateMaker func = {},
+                                  std::vector<std::uint32_t> preferred_cores = {},
+                                  std::optional<ThreadPriority> priority = std::nullopt)
         : workers_queued{num_workers}, thread_name{name} {
-        const auto lambda = [this, func](std::stop_token stop_token, std::size_t index) {
+        const auto lambda = [this, func, cores = std::move(preferred_cores),
+                             priority](std::stop_token stop_token, std::size_t index) {
             Common::SetCurrentThreadName(thread_name.data());
+            if (!cores.empty()) {
+                const std::uint32_t assigned = cores[index % cores.size()];
+                if (!Common::Horizon::PinCurrentThread(assigned)) {
+                    for (const std::uint32_t core_id : cores) {
+                        if (Common::Horizon::PinCurrentThread(core_id)) {
+                            break;
+                        }
+                    }
+                }
+            }
+            if (priority) {
+                Common::SetCurrentThreadPriority(*priority);
+            }
             {
                 [[maybe_unused]] std::conditional_t<with_state, StateType, int> state{func(index)};
                 while (!stop_token.stop_requested()) {
@@ -73,6 +102,15 @@ public:
         for (std::size_t i = 0; i < num_workers; ++i) {
             threads.emplace_back(lambda, i);
         }
+
+        detail::RegisterThreadWorker(this, [](void* worker) {
+            static_cast<StatefulThreadWorker*>(worker)->StopAndJoin();
+        });
+    }
+
+    ~StatefulThreadWorker() {
+        detail::UnregisterThreadWorker(this);
+        StopAndJoin();
     }
 
     StatefulThreadWorker& operator=(const StatefulThreadWorker&) = delete;
@@ -107,6 +145,19 @@ public:
     }
 
 private:
+    void StopAndJoin() {
+        for (auto& thread : threads) {
+            thread.request_stop();
+        }
+        condition.notify_all();
+        wait_condition.notify_all();
+        for (auto& thread : threads) {
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+    }
+
     std::queue<Task> requests;
     std::mutex queue_mutex;
     std::condition_variable_any condition;

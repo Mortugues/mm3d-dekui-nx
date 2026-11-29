@@ -12,7 +12,8 @@
 	url = https://github.com/catchorg/Catch2
 [submodule "dynarmic"]
 	path = externals/dynarmic
-	url = https://github.com/azahar-emu/dynarmic.git
+	url = https://github.com/PalindromicBreadLoaf/dynarmic-nx.git
+	branch = switch
 [submodule "xbyak"]
 	path = externals/xbyak
 	url = https://github.com/herumi/xbyak.git
@@ -84,7 +85,8 @@
 	url = https://github.com/bylaws/libadrenotools
 [submodule "oaknut"]
 	path = externals/oaknut
-	url = https://github.com/merryhime/oaknut.git
+	url = https://github.com/PalindromicBreadLoaf/oaknut-nx.git
+	branch = switch
 [submodule "compatibility-list"]
 	path = dist/compatibility_list
 	url = https://github.com/azahar-emu/compatibility-list
@@ -105,4 +107,12 @@
 	url = https://github.com/azahar-emu/dllwalker
 [submodule "externals/cryptopp"]
 	path = externals/cryptopp
-	url = https://github.com/cryptopp-modern/cryptopp-modern.git
+	url = https://github.com/PalindromicBreadLoaf/cryptopp-modern-nx.git
+	branch = switch
+[submodule "nxvk"]
+	path = externals/nxvk
+	url = https://github.com/PalindromicBreadLoaf/nxvk.git
+	branch = switch
+[submodule "externals/libusbhsfs/libusbhsfs"]
+	path = externals/libusbhsfs/libusbhsfs
+	url = https://github.com/DarkMatterCore/libusbhsfs.git

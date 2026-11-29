@@ -8,6 +8,7 @@
 #include "common/settings.h"
 #include "common/static_lru_cache.h"
 #include "common/zstd_compression.h"
+#include "video_core/overlay.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_shader_disk_cache.h"
@@ -131,12 +132,14 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVer
 
             shader.program = std::move(program);
             const vk::Device device = parent.instance.GetDevice();
+            VideoCore::NotifyShaderCompileBegin();
             parent.shader_workers.QueueWork([device, &shader, this, spirv_id] {
                 auto spirv = CompileGLSL(shader.program, vk::ShaderStageFlagBits::eVertex);
                 AppendVSSPIRV(vs_cache, spirv, spirv_id);
                 shader.program.clear();
                 shader.module = CompileSPV(spirv, device);
                 shader.MarkDone();
+                VideoCore::NotifyShaderCompileEnd();
             });
         }
 
@@ -160,13 +163,14 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
     FSConfig fs_config{regs};
 #ifdef ENABLE_MM3D_PRESENTATION
     // Restrict this presentation option to DekUI's supported MM3D title.
-    // Apply before hashing so both shader generators and the disk cache use
-    // the actual no-fog configuration, without modifying guest registers.
+    // Apply before canonicalizing and hashing so both shader generators and the
+    // disk cache use the actual no-fog configuration, without modifying guest registers.
     if (title_id == 0x0004000000125500ULL && MM3D::Fog::disabled.load() &&
         fs_config.texture.fog_mode == Pica::TexturingRegs::FogMode::Fog) {
         fs_config.texture.fog_mode.Assign(Pica::TexturingRegs::FogMode::None);
     }
 #endif
+    fs_config.Canonicalize(parent.profile);
     const auto fs_config_hash = atlas ? Common::HashCombine(fs_config.Hash(),u64{0x4d4d334441544c06}) : fs_config.Hash();
     const auto [it, new_shader] = fragment_shaders.try_emplace(fs_config_hash, parent.instance);
     auto& shader = it->second;
@@ -174,6 +178,7 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
     if (new_shader) {
         LOG_NEW_OBJECT(Render_Vulkan, "New FS config {:016X}", fs_config_hash);
 
+        VideoCore::NotifyShaderCompileBegin();
         parent.shader_workers.QueueWork([fs_config, user, this, &shader, fs_config_hash, atlas]() {
             std::vector<u32> spirv;
             const bool use_spirv = parent.profile.vk_use_spirv_generator && !atlas;
@@ -198,6 +203,7 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
                                     .fs_config = fs_config};
                 AppendFSConfig(fs_cache, entry, fs_config_hash);
             }
+            VideoCore::NotifyShaderCompileEnd();
         });
     }
 
@@ -232,6 +238,7 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFixedGeometrySh
         if (new_shader) {
             LOG_NEW_OBJECT(Render_Vulkan, "New GS config {:016X}", gs_config_hash);
 
+            VideoCore::NotifyShaderCompileBegin();
             parent.shader_workers.QueueWork([gs_config, this, &shader, gs_config_hash]() {
                 ExtraFixedGSConfig extra;
                 extra.use_clip_planes = parent.profile.has_clip_planes;
@@ -248,6 +255,7 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFixedGeometrySh
                     .gs_config = gs_config,
                 };
                 AppendGSConfig(gs_cache, entry, gs_config_hash);
+                VideoCore::NotifyShaderCompileEnd();
             });
         }
 
@@ -426,11 +434,51 @@ size_t ShaderDiskCache::CacheFile::GetTotalEntries() {
     if (file.ReadAtArray(&footer, 1, file_size - sizeof(footer)) == sizeof(footer) &&
         footer.version == CacheEntry::CacheEntryFooter::ENTRY_VERSION) {
         next_entry_id = footer.entry_id + 1;
-    } else {
-        file_size = 0;
-        return SIZE_MAX;
+        return next_entry_id;
     }
 
+    return RecoverFromTornWrite();
+}
+
+size_t ShaderDiskCache::CacheFile::RecoverFromTornWrite() {
+    CacheEntry::CacheEntryHeader info_header = ReadAtHeader(0);
+    if (!info_header.Valid() || info_header.Type() != CacheEntryType::FILE_INFO) {
+        next_entry_id = SIZE_MAX;
+        file_size = 0;
+        return next_entry_id;
+    }
+
+    size_t last_good_end = info_header.entry_size;
+    size_t last_good_id = 0;
+    size_t pos = last_good_end;
+
+    while (pos < file_size) {
+        CacheEntry::CacheEntryHeader entry_header = ReadAtHeader(pos);
+        if (!entry_header.Valid() || pos + entry_header.entry_size > file_size) {
+            break;
+        }
+
+        CacheEntry::CacheEntryFooter entry_footer{};
+        const size_t footer_pos = pos + entry_header.entry_size - sizeof(entry_footer);
+        if (file.ReadAtArray(&entry_footer, 1, footer_pos) != sizeof(entry_footer) ||
+            entry_footer.version != CacheEntry::CacheEntryFooter::ENTRY_VERSION) {
+            break;
+        }
+
+        last_good_id = entry_footer.entry_id;
+        pos += entry_header.entry_size;
+        last_good_end = pos;
+    }
+
+    if (last_good_end < file_size) {
+        LOG_WARNING(Render_Vulkan,
+                    "Disk shader cache '{}' ends in a torn entry, trimming {} "
+                    "bytes and keeping the {} entries before it",
+                    filepath, file_size - last_good_end, last_good_id + 1);
+    }
+
+    file_size = last_good_end;
+    next_entry_id = last_good_id + 1;
     return next_entry_id;
 }
 
@@ -519,7 +567,18 @@ bool ShaderDiskCache::CacheFile::SwitchMode(CacheOpMode mode) {
         }
 
         file = FileUtil::IOFile(filepath, "ab");
-        return file.IsGood();
+        if (!file.IsGood()) {
+            return false;
+        }
+        // RecoverFromTornWrite() may have shortened file_size past a damaged tail. Drop that tail
+        // for real before appending, or the next entry lands after it and the file stays broken.
+        if (file.GetSize() != file_size && !file.Resize(file_size)) {
+            LOG_WARNING(Render_Vulkan,
+                        "Could not trim torn tail from disk shader cache '{}', it will be read "
+                        "but not extended this session",
+                        filepath);
+        }
+        return true;
     }
     case CacheOpMode::DELETE: {
         next_entry_id = SIZE_MAX;

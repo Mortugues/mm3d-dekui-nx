@@ -23,6 +23,7 @@ enum class GraphicsAPI {
     Software = 0,
     OpenGL = 1,
     Vulkan = 2,
+    Deko3D = 3,
 };
 
 enum class InitClock : u32 {
@@ -47,6 +48,10 @@ enum class LayoutOption : u32 { // Shouldn't these have set numbers to prevent l
 #endif
     HybridScreen,
     CustomLayout,
+    TopScreenOnly,
+    BottomScreenOnly,
+    // Large screen filling the window with the other screen floating on top of it.
+    OverlayScreen,
 };
 
 enum class InputMappingType : u8 { AllControllers, Guid, GuidPort };
@@ -70,7 +75,8 @@ enum class SecondaryDisplayLayout : u32 {
     LargeScreen
 };
 /** Defines where the small screen will appear relative to the large screen
- * when in Large Screen mode
+ * when in Large Screen mode. Overlay Screen mode reuses these as anchors inside
+ * the large screen, where AboveLarge/BelowLarge mean top/bottom centre.
  */
 enum class SmallScreenPosition : u32 {
     TopRight,
@@ -128,6 +134,18 @@ enum class TextureSampling : u32 {
     NearestNeighbor = 1,
     Linear = 2,
 };
+
+enum class AnisotropicFiltering : u32 {
+    Off = 0,
+    X2 = 1,
+    X4 = 2,
+    X8 = 3,
+    X16 = 4,
+};
+
+constexpr u32 AnisotropyLevel(AnisotropicFiltering filtering) {
+    return 1u << static_cast<u32>(filtering);
+}
 
 enum class AspectRatio : u32 {
     Default = 0,
@@ -490,6 +508,9 @@ struct Values {
 
     // Core
     Setting<bool> use_cpu_jit{true, Keys::use_cpu_jit};
+    // Alias guest RAM into a 4 GiB host arena so the JIT reaches it without a page
+    // table walk. Ignored where no fastmem arena is available.
+    Setting<bool> fastmem{false, Keys::fastmem};
     SwitchableSetting<s32, true> cpu_clock_percentage{100, 5, 400, Keys::cpu_clock_percentage};
     SwitchableSetting<bool> is_new_3ds{true, Keys::is_new_3ds};
     SwitchableSetting<bool> lle_applets{true, Keys::lle_applets};
@@ -521,6 +542,8 @@ struct Values {
     SwitchableSetting<GraphicsAPI, true> graphics_api{
 #if defined(ANDROID) && defined(ENABLE_VULKAN) // Prefer Vulkan on Android, OpenGL on everything else
         GraphicsAPI::Vulkan,
+#elif defined(__SWITCH__) && defined(ENABLE_VULKAN) // Prefer Vulkan on Switch
+        GraphicsAPI::Vulkan,
 #elif defined(ENABLE_OPENGL)
         GraphicsAPI::OpenGL,
 #elif defined(ENABLE_VULKAN)
@@ -531,7 +554,7 @@ struct Values {
 // TODO: Add a null renderer backend for this, perhaps.
 #error "At least one renderer must be enabled."
 #endif
-        GraphicsAPI::Software, GraphicsAPI::Vulkan, Keys::graphics_api};
+        GraphicsAPI::Software, GraphicsAPI::Deko3D, Keys::graphics_api};
     // clang-format on
     SwitchableSetting<u32> physical_device{0, Keys::physical_device};
     Setting<bool> use_gles{false, Keys::use_gles};
@@ -540,11 +563,25 @@ struct Values {
     Setting<bool> dump_command_buffers{false, Keys::dump_command_buffers};
     SwitchableSetting<bool> spirv_shader_gen{true, Keys::spirv_shader_gen};
     SwitchableSetting<bool> disable_spirv_optimizer{true, Keys::disable_spirv_optimizer};
+    SwitchableSetting<bool> skip_slow_draw{false, Keys::skip_slow_draw};
+    SwitchableSetting<bool> skip_texture_copy{false, Keys::skip_texture_copy};
+    SwitchableSetting<bool> skip_cpu_write{false, Keys::skip_cpu_write};
+    SwitchableSetting<bool> async_gpu_emulation{false, Keys::async_gpu_emulation};
+    SwitchableSetting<bool> strict_gpu_sync{false, Keys::strict_gpu_sync};
     SwitchableSetting<bool> async_shader_compilation{false, Keys::async_shader_compilation};
     SwitchableSetting<bool> async_presentation{true, Keys::async_presentation};
     SwitchableSetting<bool> use_hw_shader{true, Keys::use_hw_shader};
     SwitchableSetting<bool> use_disk_shader_cache{true, Keys::use_disk_shader_cache};
     SwitchableSetting<bool> use_skip_duplicate_frames{true, Keys::use_skip_duplicate_frames};
+    SwitchableSetting<bool> use_frame_generation{false, Keys::use_frame_generation};
+    SwitchableSetting<bool> frame_generation_performance_mode{
+        false, Keys::frame_generation_performance_mode};
+    SwitchableSetting<u32, true> frame_generation_flow_scale{25, 12, 100,
+                                                            Keys::frame_generation_flow_scale};
+    SwitchableSetting<u32, true> frame_generation_multiplier{2, 2, 4,
+                                                            Keys::frame_generation_multiplier};
+    SwitchableSetting<bool> frame_generation_high_refresh{false,
+                                                          Keys::frame_generation_high_refresh};
     SwitchableSetting<bool> shaders_accurate_mul{true, Keys::shaders_accurate_mul};
 #ifdef ANDROID // TODO: Fuck this -OS
     SwitchableSetting<bool> use_vsync{false, Keys::use_vsync};
@@ -554,6 +591,10 @@ struct Values {
     SwitchableSetting<bool> use_display_refresh_rate_detection{
         true, Keys::use_display_refresh_rate_detection};
     Setting<bool> use_shader_jit{true, Keys::use_shader_jit};
+    // Draws an on-screen frame-rate counter in the top-left corner during gameplay.
+    Setting<bool> show_fps{false, Keys::show_fps};
+    // Draws the "Compiling shaders" notice during gameplay when shaders are being compiled.
+    Setting<bool> show_shader_compile_notice{false, Keys::show_shader_compile_notice};
     SwitchableSetting<u32, true> resolution_factor{1, 0, 18, Keys::resolution_factor};
     SwitchableSetting<bool> use_integer_scaling{false, Keys::use_integer_scaling};
     SwitchableSetting<double, true> frame_limit{100, 0, 1000, Keys::frame_limit};
@@ -561,6 +602,8 @@ struct Values {
     SwitchableSetting<TextureFilter> texture_filter{TextureFilter::NoFilter, Keys::texture_filter};
     SwitchableSetting<TextureSampling> texture_sampling{TextureSampling::GameControlled,
                                                         Keys::texture_sampling};
+    SwitchableSetting<AnisotropicFiltering> anisotropic_filtering{AnisotropicFiltering::X16,
+                                                                  Keys::anisotropic_filtering};
     SwitchableSetting<u16, true> delay_game_render_thread_us{0, 0, 65000,
                                                              Keys::delay_game_render_thread_us};
     SwitchableSetting<bool> simulate_3ds_gpu_timings{false, Keys::simulate_3ds_gpu_timings};
@@ -568,6 +611,7 @@ struct Values {
     SwitchableSetting<LayoutOption> layout_option{LayoutOption::Default, Keys::layout_option};
     SwitchableSetting<bool> swap_screen{false, Keys::swap_screen};
     SwitchableSetting<bool> upright_screen{false, Keys::upright_screen};
+    SwitchableSetting<bool> upright_screen_flipped{false, Keys::upright_screen_flipped};
     SwitchableSetting<SecondaryDisplayLayout> secondary_display_layout{
         SecondaryDisplayLayout::OppositeScreenOnly, Keys::secondary_display_layout};
     SwitchableSetting<std::vector<LayoutOption>> layouts_to_cycle{
@@ -583,6 +627,11 @@ struct Values {
     SwitchableSetting<int> screen_gap{0, Keys::screen_gap};
     SwitchableSetting<SmallScreenPosition> small_screen_position{SmallScreenPosition::BottomRight,
                                                                  Keys::small_screen_position};
+    SwitchableSetting<SmallScreenPosition> overlay_screen_position{
+        SmallScreenPosition::BottomRight, Keys::overlay_screen_position};
+    SwitchableSetting<u16, true> overlay_screen_size{25, 10, 60, Keys::overlay_screen_size};
+    SwitchableSetting<u16, true> overlay_screen_opacity{100, 10, 100,
+                                                        Keys::overlay_screen_opacity};
     Setting<u16> custom_top_x{0, Keys::custom_top_x};
     Setting<u16> custom_top_y{0, Keys::custom_top_y};
     Setting<u16> custom_top_width{800, Keys::custom_top_width};

@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <list>
 #include <span>
 #include <unordered_map>
@@ -34,6 +35,11 @@ public:
     explicit CustomTexManager(Core::System& system);
     ~CustomTexManager();
 
+    /// Sets the application title used for texture load and dump paths.
+    void SetTitleId(u64 title_id_) {
+        title_id = title_id_;
+    }
+
     /// Processes queued texture uploads
     void TickFrame();
 
@@ -59,6 +65,12 @@ public:
     /// Decodes the textures in material to a consumable format and uploads it.
     bool Decode(Material* material, std::function<bool()>&& upload);
 
+    /// True once the decoded custom textures have reached the memory budget.
+    bool IsOverMemoryBudget() const noexcept {
+        return max_custom_tex_mem != 0 &&
+               custom_tex_mem_usage.load(std::memory_order_relaxed) >= max_custom_tex_mem;
+    }
+
     /// True when mipmap uploads should be skipped (legacy packs only)
     bool SkipMipmaps() const noexcept {
         return skip_mipmap;
@@ -67,6 +79,11 @@ public:
     /// Returns true if the pack uses the new hashing method.
     bool UseNewHash() const noexcept {
         return use_new_hash;
+    }
+
+    /// True once a pack with at least one usable texture has been found for this title.
+    bool HasMaterials() const noexcept {
+        return has_materials;
     }
 
 private:
@@ -79,8 +96,10 @@ private:
     /// Creates the thread workers.
     void CreateWorkers();
 
+    /// Computes the per-session custom-texture memory budget from available memory.
+    void ComputeMemoryBudget();
+
 private:
-    Core::System& system;
     Frontend::ImageInterface& image_interface;
     std::unordered_set<u64> dumped_textures;
     std::unordered_map<u64, std::unique_ptr<Material>> material_map;
@@ -88,7 +107,11 @@ private:
     std::vector<std::unique_ptr<CustomTexture>> custom_textures;
     std::list<AsyncUpload> async_uploads;
     std::unique_ptr<Common::ThreadWorker> workers;
+    std::atomic<u64> custom_tex_mem_usage{0};
+    u64 max_custom_tex_mem{0};
+    u64 title_id{};
     bool textures_loaded{false};
+    bool has_materials{false};
     bool async_custom_loading{true};
     bool skip_mipmap{false};
     bool flip_png_files{true};

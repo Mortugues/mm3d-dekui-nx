@@ -2,13 +2,19 @@
 // Licensed under GPLv2 or any later version
 // Refer to the license.txt file included.
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <span>
 #include <queue>
 #include "common/polyfill_thread.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
+#ifdef ENABLE_LSFG
+#include "video_core/frame_generation.h"
+#include "video_core/renderer_vulkan/vk_lsfg.h"
+#endif
 
 VK_DEFINE_HANDLE(VmaAllocation)
 
@@ -19,6 +25,7 @@ class EmuWindow;
 #ifdef ENABLE_MM3D_PRESENTATION
 #include "mm3d/camera_midpoint.h"
 #include "mm3d/input_latency.h"
+#include "mm3d/interpolation_performance.h"
 namespace MM3D { class Overlay; }
 #endif
 
@@ -29,6 +36,36 @@ class Swapchain;
 class Scheduler;
 class RenderManager;
 
+struct OverlayDraw {
+    struct Batch {
+        std::array<float, 4> color;
+        u32 first;
+        u32 count;
+    };
+    std::vector<Batch> batches;
+    u32 base_vertex{};
+
+    void Clear() {
+        batches.clear();
+        base_vertex = 0;
+    }
+};
+
+constexpr u32 kOverlayCount = 4;
+
+#ifdef ENABLE_LSFG
+
+constexpr u64 kOverlayBufferSize = 256 * 1024;
+
+class OverlayRecorder {
+public:
+    virtual ~OverlayRecorder() = default;
+
+    virtual void RecordOverlays(vk::CommandBuffer cmdbuf, vk::Buffer vertex_buffer,
+                                std::span<const OverlayDraw> overlays) = 0;
+};
+#endif
+
 struct Frame {
 #ifdef ENABLE_MM3D_PRESENTATION
     MM3D::InputLatency::Frame input_timing;
@@ -36,6 +73,8 @@ struct Frame {
 #endif
     u32 width;
     u32 height;
+    u32 present_width;
+    u32 present_height;
     VmaAllocation allocation;
     vk::Framebuffer framebuffer;
     vk::Image image;
@@ -43,6 +82,16 @@ struct Frame {
     vk::Semaphore render_ready;
     vk::Fence present_done;
     vk::CommandBuffer cmdbuf;
+#ifdef ENABLE_LSFG
+    std::array<vk::CommandBuffer, kMaxGeneratedFrames> generated_cmdbufs;
+    VideoCore::FrameGenerationDecision frame_gen;
+    std::array<OverlayDraw, kOverlayCount> overlays;
+    bool overlays_deferred;
+    VmaAllocation overlay_allocation;
+    vk::Buffer overlay_buffer;
+    u8* overlay_data;
+    u64 overlay_offset;
+#endif
 };
 
 class PresentWindow final {
@@ -63,6 +112,14 @@ public:
     /// Queues the provided frame for presentation.
     void Present(Frame* frame);
 
+#ifdef ENABLE_LSFG
+    [[nodiscard]] VideoCore::FrameGenerationDecision ClassifyFrameGeneration();
+
+    void SetOverlayRecorder(OverlayRecorder* recorder) {
+        overlay_recorder = recorder;
+    }
+#endif
+
     /// This is called to notify the rendering backend of a surface change
     void NotifySurfaceChanged();
 
@@ -78,10 +135,53 @@ public:
         return swapchain.GetSurfaceFormat().format;
     }
 
+    bool CanScalePresent() const noexcept {
+        return blit_supported;
+    }
+
 private:
     void PresentThread(std::stop_token token);
 
+    void RecreateSwapchain(u32 width, u32 height);
+
+    void AcquireSwapchainImage(u32 width, u32 height);
+
+    struct BlitSource {
+        vk::Image image;
+        u32 width;
+        u32 height;
+        vk::ImageLayout layout;
+        vk::AccessFlags access;
+        vk::PipelineStageFlags stage;
+    };
+
+    void RecordBlitToSwapchain(vk::CommandBuffer cmdbuf, const BlitSource& source,
+                               vk::Image swapchain_image, bool overlay_follows);
+
+#ifdef ENABLE_MM3D_PRESENTATION
+    void SubmitAndPresent(vk::CommandBuffer cmdbuf, vk::Semaphore render_ready, vk::Fence fence,
+                          MM3D::InterpolationPerformance::PresentTrace* trace = nullptr);
+#else
+    void SubmitAndPresent(vk::CommandBuffer cmdbuf, vk::Semaphore render_ready, vk::Fence fence);
+#endif
+
     void CopyToSwapchain(Frame* frame, bool repeat = false);
+
+#ifdef ENABLE_LSFG
+    void CreateOverlayBuffer(Frame& frame);
+
+    vk::RenderPass CreateOverlayRenderpass();
+
+    void RecreateOverlayTargets();
+
+    void RecordOverlayPass(vk::CommandBuffer cmdbuf, const Frame* frame);
+
+    void ResetFrameGeneration();
+
+    void UpdateFrameGeneration(Frame* frame);
+
+    bool CopyToSwapchainGenerated(Frame* frame);
+#endif
 
     vk::RenderPass CreateRenderpass();
 
@@ -117,9 +217,29 @@ private:
 #endif
     bool vsync_enabled{};
     bool blit_supported;
+    bool async_presentation{true};
     bool use_present_thread{true};
     bool defer_present_handoff{};
     void* last_render_surface{};
+#ifdef ENABLE_LSFG
+    LsfgBridgePtr lsfg_bridge;
+    struct LsfgConfig {
+        u32 width;
+        u32 height;
+        u32 multiplier;
+        u32 flow_scale;
+        bool performance_mode;
+
+        bool operator==(const LsfgConfig&) const = default;
+    };
+    LsfgConfig lsfg_config{};
+    bool lsfg_attempted{};
+    std::atomic<bool> lsfg_unavailable{};
+    OverlayRecorder* overlay_recorder{};
+    vk::RenderPass overlay_renderpass;
+    std::vector<vk::ImageView> overlay_views;
+    std::vector<vk::Framebuffer> overlay_framebuffers;
+#endif
 };
 
 } // namespace Vulkan

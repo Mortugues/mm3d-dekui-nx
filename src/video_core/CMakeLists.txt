@@ -9,10 +9,16 @@ add_library(video_core STATIC EXCLUDE_FROM_ALL
     custom_textures/material.h
     debug_utils/debug_utils.cpp
     debug_utils/debug_utils.h
+    frame_generation.cpp
+    frame_generation.h
     gpu.cpp
     gpu.h
     gpu_debugger.h
     gpu_impl.h
+    gpu_thread.cpp
+    gpu_thread.h
+    overlay.cpp
+    overlay.h
     pica_types.h
     precompiled_headers.h
     rasterizer_accelerated.cpp
@@ -158,6 +164,8 @@ endif()
 if (ENABLE_VULKAN)
     target_sources(video_core PRIVATE
         renderer_vulkan/pica_to_vk.h
+        renderer_vulkan/overlay_font.cpp
+        renderer_vulkan/overlay_font.h
         renderer_vulkan/renderer_vulkan.cpp
         renderer_vulkan/renderer_vulkan.h
         renderer_vulkan/vk_blit_helper.cpp
@@ -207,6 +215,49 @@ if (ENABLE_VULKAN)
         target_link_libraries(video_core PRIVATE cryptopp)
     endif()
     target_link_libraries(video_core PRIVATE vulkan-headers vma sirit SPIRV glslang)
+    if (ENABLE_LSFG)
+        target_sources(video_core PRIVATE
+            renderer_vulkan/vk_lsfg.cpp
+            renderer_vulkan/vk_lsfg.h
+        )
+        target_link_libraries(video_core PRIVATE lsfg-vk)
+    endif()
+    if (DEKOPON)
+        # vulkan.hpp changes type definitions when platform extensions are enabled.
+        target_compile_definitions(video_core PRIVATE VK_USE_PLATFORM_VI_NN)
+    endif()
+endif()
+
+if (ENABLE_DEKO3D)
+    target_sources(video_core PRIVATE
+        renderer_deko3d/dk_common.h
+        renderer_deko3d/dk_display_switch.cpp
+        renderer_deko3d/dk_display_switch.h
+        renderer_deko3d/dk_memory.cpp
+        renderer_deko3d/dk_memory.h
+        renderer_deko3d/dk_rasterizer.cpp
+        renderer_deko3d/dk_rasterizer.h
+        renderer_deko3d/dk_rasterizer_cache.cpp
+        renderer_deko3d/dk_shader.cpp
+        renderer_deko3d/dk_shader.h
+        renderer_deko3d/dk_shader_compiler.cpp
+        renderer_deko3d/dk_shader_compiler.h
+        renderer_deko3d/dk_texture_runtime.cpp
+        renderer_deko3d/dk_texture_runtime.h
+        renderer_deko3d/pica_to_dk.h
+        renderer_deko3d/renderer_deko3d.cpp
+        renderer_deko3d/renderer_deko3d.h
+        renderer_deko3d/uam_bridge.h
+    )
+    set_source_files_properties(renderer_deko3d/dk_display_switch.cpp PROPERTIES
+        SKIP_PRECOMPILE_HEADERS ON)
+
+    find_library(DEKO3D_LIBRARY NAMES deko3d PATHS "${DEVKITPRO}/libnx/lib" REQUIRED)
+    target_link_libraries(video_core PRIVATE ${DEKO3D_LIBRARY})
+
+    # Runtime GLSL->DKSH shader compiler.
+    include(Uam)
+    target_link_libraries(video_core PRIVATE uam)
 endif()
 
 if(ENABLE_SDL2)

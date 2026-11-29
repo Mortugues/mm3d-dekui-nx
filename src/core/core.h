@@ -6,8 +6,11 @@
 
 #include <atomic>
 #include <chrono>
+#include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <boost/optional.hpp>
 #include <boost/serialization/version.hpp>
@@ -222,10 +225,38 @@ public:
     }
 
     void InvalidateCacheRange(u32 start_address, std::size_t length) {
+        if (defer_cache_invalidation != 0) [[unlikely]] {
+            deferred_invalidations.emplace_back(start_address,
+                                                start_address + static_cast<u32>(length));
+            return;
+        }
         for (const auto& cpu : cpu_cores) {
             cpu->InvalidateCacheRange(start_address, length);
         }
     }
+
+    /**
+     * Batches every InvalidateCacheRange issued while alive into a merged set, flushed on
+     * destruction.
+     */
+    class ScopedDeferredCacheInvalidation {
+    public:
+        explicit ScopedDeferredCacheInvalidation(System& system_) : system{system_} {
+            system.defer_cache_invalidation++;
+        }
+
+        ~ScopedDeferredCacheInvalidation() {
+            if (--system.defer_cache_invalidation == 0) {
+                system.FlushDeferredCacheInvalidations();
+            }
+        }
+
+        ScopedDeferredCacheInvalidation(const ScopedDeferredCacheInvalidation&) = delete;
+        ScopedDeferredCacheInvalidation& operator=(const ScopedDeferredCacheInvalidation&) = delete;
+
+    private:
+        System& system;
+    };
 
     /**
      * Gets a reference to the emulated DSP.
@@ -236,6 +267,12 @@ public:
     }
 
     [[nodiscard]] VideoCore::GPU& GPU();
+
+    /// Null before the GPU exists and for the whole of its destruction, so anything the GPU can
+    /// reach on the way down has to ask for it this way rather than through GPU().
+    [[nodiscard]] VideoCore::GPU* GPUPtr() {
+        return gpu.get();
+    }
 
     /**
      * Gets a reference to the service manager.
@@ -305,6 +342,9 @@ public:
     std::unique_ptr<PerfStats> perf_stats;
     FrameLimiter frame_limiter;
 
+    /// Periodically writes a frame timing summary to the log.
+    void LogPerfStats(const PerfStats::Results& results);
+
     void SetStatus(ResultStatus new_status, const char* details = nullptr) {
         status = new_status;
         if (details) {
@@ -368,6 +408,17 @@ public:
         return save_state_status;
     }
 
+    /// The outcome of a save state request issued through SendSignal.
+    struct SaveStateEvent {
+        bool loading;
+        u32 slot;
+        bool success;
+        std::string message; ///Failure reason, empty on success.
+    };
+
+    /// Returns the most recent save state outcome and clears it.
+    std::optional<SaveStateEvent> TakeSaveStateEvent();
+
     void SaveState(u32 slot) const;
 
     void LoadState(u32 slot);
@@ -410,6 +461,37 @@ public:
 
     void RegisterInfoLEDColorChanged(const std::function<void()>& func) {
         info_led_color_changed = func;
+    }
+
+    enum class MoviePlaybackSource : u8 {
+        Cro,
+        Y2r,
+    };
+
+    void SetMoviePlaybackState(MoviePlaybackSource source, bool playing) {
+        const u8 source_bit = static_cast<u8>(1U << static_cast<u8>(source));
+        const bool was_playing = movie_playback_sources != 0;
+        if (playing) {
+            movie_playback_sources |= source_bit;
+        } else {
+            movie_playback_sources &= static_cast<u8>(~source_bit);
+        }
+        const bool is_playing = movie_playback_sources != 0;
+        if (was_playing != is_playing && movie_playback_state_changed) {
+            movie_playback_state_changed(is_playing);
+        }
+    }
+
+    void ResetMoviePlaybackState() {
+        const bool was_playing = movie_playback_sources != 0;
+        movie_playback_sources = 0;
+        if (was_playing && movie_playback_state_changed) {
+            movie_playback_state_changed(false);
+        }
+    }
+
+    void RegisterMoviePlaybackStateChanged(const std::function<void(bool)>& func) {
+        movie_playback_state_changed = func;
     }
 
     void SetDebugNextProcessFlag() {
@@ -461,6 +543,12 @@ private:
 
     /// Path for current inserted cartridge
     std::string inserted_cartridge;
+
+    /// Merges the ranges collected under ScopedDeferredCacheInvalidation and invalidates them.
+    void FlushDeferredCacheInvalidations();
+
+    std::vector<std::pair<u32, u32>> deferred_invalidations;
+    u32 defer_cache_invalidation = 0;
 
     /// ARM11 CPU core
     std::vector<std::shared_ptr<ARM_Interface>> cpu_cores;
@@ -519,6 +607,22 @@ private:
     u32 save_state_slot = 0;
     std::chrono::steady_clock::time_point save_state_request_time{};
 
+    // Polled once per run loop iteration, so the empty case stays off the mutex.
+    std::atomic_bool save_state_event_pending{false};
+    std::mutex save_state_event_mutex;
+    std::optional<SaveStateEvent> save_state_event;
+    void PostSaveStateEvent(bool loading, u32 slot, bool success, std::string message);
+
+    /// Worst sample seen since the last perf log line.
+    struct PerfLogState {
+        std::chrono::steady_clock::time_point last_log{};
+        double min_game_fps = std::numeric_limits<double>::max();
+        double min_emulation_speed = std::numeric_limits<double>::max();
+        double max_frametime = 0.0;
+        u32 samples = 0;
+    };
+    PerfLogState perf_log_state;
+
     ResultStatus status = ResultStatus::Success;
     std::string status_details = "";
     /// Saved variables for reset
@@ -548,6 +652,8 @@ private:
 
     Common::Vec3<u8> info_led_color;
     std::function<void()> info_led_color_changed;
+    u8 movie_playback_sources{};
+    std::function<void(bool)> movie_playback_state_changed;
 
     bool debug_next_process;
     int override_gdb_port = -1;

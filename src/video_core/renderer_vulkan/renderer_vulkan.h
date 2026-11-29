@@ -4,6 +4,11 @@
 
 #pragma once
 
+#include <array>
+#include <chrono>
+#include <span>
+#include <vector>
+
 #include "common/common_types.h"
 #include "common/math_util.h"
 #include "video_core/renderer_base.h"
@@ -67,7 +72,12 @@ struct PresentUniformData {
 static_assert(sizeof(PresentUniformData) == 116,
               "PresentUniformData does not structure in shader!");
 
-class RendererVulkan : public VideoCore::RendererBase {
+class RendererVulkan : public VideoCore::RendererBase
+#ifdef ENABLE_LSFG
+    ,
+                       public OverlayRecorder
+#endif
+{
     static constexpr std::size_t PRESENT_PIPELINES = 3;
 
 public:
@@ -87,11 +97,13 @@ public:
 private:
     void ReloadPipeline(Settings::StereoRenderOption render_3d);
     void CompileShaders();
+    void CreateOverlayFont();
     void BuildLayouts();
     void BuildPipelines();
     void ConfigureFramebufferTexture(TextureInfo& texture,
                                      const Pica::FramebufferConfig& framebuffer);
     void ConfigureRenderPipeline();
+    std::array<bool, 3> GetPresentedScreens() const;
     void PrepareRendertarget();
     void RenderScreenshot();
     void RenderScreenshotWithStagingCopy();
@@ -100,7 +112,8 @@ private:
     void RenderToWindow(PresentWindow& window, const Layout::FramebufferLayout& layout,
                         bool flipped);
 
-    void DrawScreens(Frame* frame, const Layout::FramebufferLayout& layout, bool flipped);
+    void DrawScreens(Frame* frame, const Layout::FramebufferLayout& layout,
+                     const Layout::FramebufferLayout& overlay_layout, bool flipped);
     void DrawBottomScreen(const Layout::FramebufferLayout& layout,
                           const Common::Rectangle<u32>& bottom_screen);
 
@@ -126,6 +139,23 @@ private:
 
     void DrawCursor(const Layout::FramebufferLayout& layout);
 
+    OverlayDraw PrepareFpsOverlay(const Layout::FramebufferLayout& layout, Frame* frame);
+
+    OverlayDraw PrepareShaderNotice(const Layout::FramebufferLayout& layout, Frame* frame);
+
+    OverlayDraw PrepareToast(const Layout::FramebufferLayout& layout, Frame* frame);
+
+    OverlayDraw PrepareQuickMenu(const Layout::FramebufferLayout& layout, Frame* frame);
+
+    bool UploadOverlayVertices(Frame* frame, const std::vector<float>& verts, OverlayDraw& overlay);
+
+    void RecordOverlay(OverlayDraw overlay);
+
+#ifdef ENABLE_LSFG
+    void RecordOverlays(vk::CommandBuffer cmdbuf, vk::Buffer vertex_buffer,
+                        std::span<const OverlayDraw> overlays) override;
+#endif
+
     void LoadFBToScreenInfo(const Pica::FramebufferConfig& framebuffer, ScreenInfo& screen_info,
                             bool right_eye);
     void FillScreen(Common::Vec3<u8> color, const TextureInfo& texture);
@@ -143,6 +173,11 @@ private:
     RenderManager renderpass_cache;
     PresentWindow main_present_window;
     StreamBuffer vertex_buffer;
+    // Dedicated ring for overlay geometry.
+    // This is imperitive to having the menu work and definitely didn't take me
+    // multiple hours of debugging to figure out the menu was eating itself.
+    // See the note in renderer_vulkan.cpp regarding why.
+    StreamBuffer overlay_vertex_buffer;
     DescriptorUpdateQueue update_queue;
     RasterizerVulkan rasterizer;
     std::unique_ptr<PresentWindow> secondary_present_window_ptr;
@@ -166,9 +201,28 @@ private:
     vk::ShaderModule cursor_fragment_shader{};
     vk::Pipeline cursor_pipeline{};
     vk::UniquePipelineLayout cursor_pipeline_layout{};
-    bool isSecondaryWindow;
-    bool secondaryWindowEnabled;
-    bool screenRendered;
+
+    // Text is drawn with a pre-baked font that lies in overlay_font.h/cpp
+    vk::ShaderModule overlay_vertex_shader{};
+    vk::ShaderModule overlay_fragment_shader{};
+    vk::Pipeline overlay_pipeline{};
+    vk::UniquePipelineLayout overlay_pipeline_layout{};
+    vk::Image overlay_font_image{};
+    VmaAllocation overlay_font_allocation{};
+    vk::ImageView overlay_font_view{};
+    vk::Sampler overlay_font_sampler{};
+    vk::UniqueDescriptorSetLayout overlay_descriptor_layout{};
+    vk::UniqueDescriptorPool overlay_descriptor_pool{};
+    vk::DescriptorSet overlay_descriptor_set{};
+    float overlay_game_fps = 0.0f;
+    std::chrono::steady_clock::time_point overlay_last_update{};
+    // Keeps the shader-compile notice on screen for a short tail after the last build so
+    // one can actually read it.
+    std::chrono::steady_clock::time_point shader_notice_until{};
+
+    bool isSecondaryWindow = false;
+    bool secondaryWindowEnabled = false;
+    bool screenRendered = false;
 };
 
 } // namespace Vulkan

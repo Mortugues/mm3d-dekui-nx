@@ -184,7 +184,11 @@ bool EmuWindow::TouchPressed(unsigned framebuffer_x, unsigned framebuffer_y) {
 
     if (!framebuffer_layout.is_rotated) {
         std::swap(touch_state->touch_x, touch_state->touch_y);
-        touch_state->touch_x = 1.f - touch_state->touch_x;
+        if (framebuffer_layout.is_upright_flipped) {
+            touch_state->touch_y = 1.f - touch_state->touch_y;
+        } else {
+            touch_state->touch_x = 1.f - touch_state->touch_x;
+        }
     }
 
     touch_state->touch_pressed = true;
@@ -257,6 +261,14 @@ void EmuWindow::UpdateCurrentFramebufferLayout(u32 width, u32 height, bool is_po
                 Layout::SingleFrameLayout(width, height, Settings::values.swap_screen.GetValue(),
                                           Settings::values.upright_screen.GetValue());
             break;
+        case Settings::LayoutOption::TopScreenOnly:
+            layout = Layout::SingleFrameLayout(width, height, false,
+                                               Settings::values.upright_screen.GetValue());
+            break;
+        case Settings::LayoutOption::BottomScreenOnly:
+            layout = Layout::SingleFrameLayout(width, height, true,
+                                               Settings::values.upright_screen.GetValue());
+            break;
         case Settings::LayoutOption::LargeScreen:
             layout =
                 Layout::LargeFrameLayout(width, height, Settings::values.swap_screen.GetValue(),
@@ -273,7 +285,15 @@ void EmuWindow::UpdateCurrentFramebufferLayout(u32 width, u32 height, bool is_po
             layout =
                 Layout::LargeFrameLayout(width, height, Settings::values.swap_screen.GetValue(),
                                          Settings::values.upright_screen.GetValue(), 1.0f,
-                                         Settings::SmallScreenPosition::MiddleRight);
+                                         Settings::values.small_screen_position.GetValue());
+            break;
+        case Settings::LayoutOption::OverlayScreen:
+            layout = Layout::OverlayFrameLayout(
+                width, height, Settings::values.swap_screen.GetValue(),
+                Settings::values.upright_screen.GetValue(),
+                Settings::values.overlay_screen_size.GetValue(),
+                Settings::values.overlay_screen_position.GetValue(),
+                Settings::values.overlay_screen_opacity.GetValue());
             break;
 #ifndef ANDROID
         case Settings::LayoutOption::SeparateWindows:
