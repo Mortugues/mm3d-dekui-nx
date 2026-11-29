@@ -83,11 +83,18 @@ option (off by default, so HUD changes preview live; note the in-game clock keep
 
 ## Performance
 
-The Switch's CPU is far slower than a PC. Start with **Graphics → Frame rate → Original**
-(the game's 30 FPS): DekUI's default, 60FPS CPU interpolation, can stutter even on some PCs.
-If that runs well, try **60FPS GPU interpolation**, which is lighter but hitches while
-shaders compile. Keep **Internal resolution** modest (2x–3x handheld). **Remember compiled
-shaders** reduces hitches over time.
+The Switch's CPU is far slower than a PC, so DekUI on Switch starts at **Graphics → Frame
+rate → Original** (the game's 30 FPS) with **Hardware shaders** on. Desktop DekUI's default,
+60FPS CPU interpolation, runs every vertex shader on the CPU and is far too heavy here.
+
+- If Original runs well, **60FPS GPU interpolation** is the lighter 60 FPS mode, but it
+  hitches while shaders compile. Avoid the CPU mode: it also turns Hardware shaders off,
+  and they stay off until you tick them again after switching back.
+- Keep **Internal resolution** low: 1x is the 3DS's own resolution, 2x looks sharper on the
+  Switch screen and costs more GPU time.
+- **Remember compiled shaders** reduces hitches over time; the first visit to each area
+  stutters while its shaders compile.
+- An overclock with sys-clk is the usual next step if busy areas still drop below 30.
 
 ## Troubleshooting
 

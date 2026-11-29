@@ -13,6 +13,7 @@
 #include <utility>
 
 #include <fmt/format.h>
+#include <json.hpp>
 
 #include "citra_switch/config.h"
 #include "citra_switch/dekui_nx.h"
@@ -77,6 +78,40 @@ struct TouchState {
     return {kAssets,
             FileUtil::GetUserPath(FileUtil::UserPath::LoadDir) + "mods/0004000000125500/",
             FileUtil::GetUserPath(FileUtil::UserPath::ConfigDir) + "mm3d-original/"};
+}
+
+// --- Switch defaults ------------------------------------------------------------------
+
+// DekUI's desktop default is 60 FPS CPU interpolation, which also turns hardware shaders
+// off. On the Switch that leaves all vertex shading to its slow CPU, so an install starts
+// at the game's own 30 FPS with hardware shaders instead. Done once per install (marker
+// kept outside DekUI's settings file, which drops keys it doesn't know), so a later choice
+// of 60 FPS from the menu is kept.
+constexpr const char* kSwitchTuning = "1";
+
+void TuneForSwitch(const std::string& settings_dir) {
+    const std::string marker =
+        FileUtil::GetUserPath(FileUtil::UserPath::ConfigDir) + "dekui-switch-tuning.txt";
+    std::string done;
+    FileUtil::ReadFileToString(true, marker, done);
+    if (Common::StripSpaces(done) == kSwitchTuning) return;
+
+    const std::string path = settings_dir + "/presentation.json";
+    std::string text;
+    FileUtil::ReadFileToString(true, path, text);
+    auto settings = nlohmann::ordered_json::parse(text, nullptr, false);
+    if (settings.is_object()) {
+        settings["interpolation_60fps"] = false;
+        FileUtil::WriteStringToFile(true, path, settings.dump(4) + "\n");
+    } else {
+        LOG_WARNING(Frontend, "DekUI: couldn't read {} to apply Switch defaults", path);
+    }
+    auto& hardware_shaders = Settings::values.use_hw_shader;
+    hardware_shaders.SetGlobal(true);
+    hardware_shaders.SetValue(true);
+    SaveConfig();
+    FileUtil::WriteStringToFile(true, marker, kSwitchTuning);
+    LOG_INFO(Frontend, "DekUI: Switch defaults applied (original frame rate, hardware shaders)");
 }
 
 // --- Finding the game ----------------------------------------------------------------
@@ -328,6 +363,7 @@ void Startup() {
         LOG_ERROR(Frontend, "DekUI defaults: {}", error);
         SetMenuNotice("DekUI: " + error, true);
     }
+    TuneForSwitch(settings_dir);
     const void* font = nullptr;
     std::size_t font_size = 0;
     if (DekuiNx::LoadSystemFont(&font, &font_size)) {
