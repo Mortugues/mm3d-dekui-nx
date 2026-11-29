@@ -530,11 +530,14 @@ bool OnBoot(std::uint64_t program_id, const std::string& path) {
         s_boot_refused = true;
         return false;
     }
-    // DekUI draws everything on the top screen (desktop DekUI forces the same). Per-game
-    // values, restored in OnStop, so other games keep the player's layout.
+    // DekUI draws everything on the top screen (desktop DekUI forces the same); the bottom
+    // screen is still rendered, because DekUI copies parts of it (minimap, notebook), but
+    // never shown. Top Screen Only ignores swap_screen, so nothing can flip it into view.
+    // Per-game values, restored in OnStop, so other games keep the player's layout. The
+    // frontend relayouts once these are set: the window was laid out before this ran.
     auto& v = Settings::values;
     v.layout_option.SetGlobal(false);
-    v.layout_option.SetValue(Settings::LayoutOption::SingleScreen);
+    v.layout_option.SetValue(Settings::LayoutOption::TopScreenOnly);
     v.swap_screen.SetGlobal(false);
     v.swap_screen.SetValue(false);
     v.upright_screen.SetGlobal(false);

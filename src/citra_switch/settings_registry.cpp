@@ -8,10 +8,14 @@
 #include <cmath>
 #include <cstdio>
 #include <sstream>
+#include <string_view>
 #include <type_traits>
 
 #include "audio_core/dsp_interface.h"
 #include "citra_switch/config.h"
+#ifdef ENABLE_MM3D_PRESENTATION
+#include "citra_switch/dekui.h"
+#endif
 #include "citra_switch/input.h"
 #include "citra_switch/menu_data.h"
 #include "citra_switch/overlay_menu.h"
@@ -1260,6 +1264,25 @@ std::vector<SettingEntry> BuildRegistry() {
     BuildConsole(entries);
     BuildStorage(entries);
     BuildAdvanced(entries);
+#ifdef ENABLE_MM3D_PRESENTATION
+    // DekUI shows only the top screen; these would bring the bottom screen back (or do
+    // nothing under its override), so the in-game menu hides them while DekUI runs.
+    static constexpr std::string_view kTwoScreenEntries[] = {
+        "Screen Layout",        "Swap Screens",           "Large Screen Proportion",
+        "Screen Gap",           "Overlay Screen Position", "Overlay Screen Size",
+        "Overlay Screen Opacity",
+    };
+    for (SettingEntry& entry : entries) {
+        if (entry.label == nullptr ||
+            std::find(std::begin(kTwoScreenEntries), std::end(kTwoScreenEntries),
+                      std::string_view{entry.label}) == std::end(kTwoScreenEntries)) {
+            continue;
+        }
+        entry.quick_visible = [shown = std::move(entry.quick_visible)] {
+            return !Dekui::IsActive() && (!shown || shown());
+        };
+    }
+#endif
     return entries;
 }
 

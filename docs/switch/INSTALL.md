@@ -52,6 +52,10 @@ menu (save states, controller mapping, cheats, quit) is the **Emulator menu**
 button at the bottom of DekUI's settings. A lone + or − reaches the game a moment late
 (80 ms), so pressing one slightly before the other doesn't open the pause screen.
 
+Only the 3DS top screen is ever shown: DekUI moves everything from the bottom screen onto
+it (map, items, notebook), as desktop DekUI does. The Emulator menu's screen layout options
+are hidden while DekUI runs.
+
 While the settings are open they take over the controls and the game receives no input:
 
 | Button | Action |

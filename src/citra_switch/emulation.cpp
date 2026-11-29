@@ -368,6 +368,10 @@ bool BootRom(const std::string& rom_arg) {
     if (!Dekui::OnBoot(settings_program_id, path)) {
         return false;
     }
+    // The window was laid out when it was created, before DekUI's top-screen-only override;
+    // the GPU doesn't exist yet, so ApplySettings below can't redo it. The emulation thread
+    // relayouts before its first frame.
+    s_layout_update_pending.store(true, std::memory_order_release);
 #endif
 
     system.ApplySettings();
