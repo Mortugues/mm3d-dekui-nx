@@ -267,8 +267,19 @@ bool PrepareBeforeLaunch(const std::string& rom) {
     return true;
 }
 
+static void RestoreGameOverrides() {
+    auto& v = Settings::values;
+    v.layout_option.SetGlobal(true);
+    v.swap_screen.SetGlobal(true);
+    v.upright_screen.SetGlobal(true);
+    v.upright_screen_flipped.SetGlobal(true);
+    v.async_gpu_emulation.SetGlobal(true);
+}
+
 bool OnBoot(std::uint64_t program_id, const std::string& path) {
     s_active = false;
+    // A boot that failed after the overrides below must not leak them into this game.
+    RestoreGameOverrides();
     if (program_id != ::Dekui::kTitleId) return true;
     if (!::Dekui::GameFilesReady(path, Locations())) {
         SetMenuNotice("DekUI needs Majora's Mask 3D (USA v1.1) as a decrypted .3ds or .cci file", true);
@@ -311,12 +322,7 @@ void OnStop() {
     if (s_paused_by_menu) SetEmulationPaused(false);
     s_paused_by_menu = false;
     MM3D::overlay_visible.store(false);
-    auto& v = Settings::values;
-    v.layout_option.SetGlobal(true);
-    v.swap_screen.SetGlobal(true);
-    v.upright_screen.SetGlobal(true);
-    v.upright_screen_flipped.SetGlobal(true);
-    v.async_gpu_emulation.SetGlobal(true);
+    RestoreGameOverrides();
 }
 
 void OnEmuThreadStep() {

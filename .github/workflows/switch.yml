@@ -2,7 +2,7 @@ name: DekUI for Switch (.nro)
 
 on:
   push:
-    branches: [main]
+    branches: [main, switch-port]
     tags: ['v*']
   pull_request:
   workflow_dispatch:
