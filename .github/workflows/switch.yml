@@ -54,7 +54,8 @@ jobs:
           git -C nxvk fetch -q --depth 1 origin "$NXVK_REF"
           git -C nxvk checkout -q FETCH_HEAD
           # Builds the toolchain image (devkitA64 + Rust + LLVM) and then the driver archives.
-          make -C nxvk CONTAINER=docker driver
+          # As root: the container writes root-owned files that later host-side steps touch.
+          sudo make -C nxvk CONTAINER=docker driver
       - name: Collect the archives Dekopon links
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
