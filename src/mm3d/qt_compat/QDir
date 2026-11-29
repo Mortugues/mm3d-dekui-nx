@@ -1,0 +1,3 @@
+// Qt Core compatibility header for builds without Qt (see qt_compat.h).
+#pragma once
+#include "qt_compat.h"
