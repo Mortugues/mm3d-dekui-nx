@@ -26,11 +26,13 @@ void OnStop();
 // Emulation-thread hook, once per run-loop slice (game-language changes from the menu).
 void OnEmuThreadStep();
 
-// True while Majora's Mask 3D runs with DekUI's layer.
+// True while Majora's Mask 3D runs with DekUI's layer. The frontend then routes the
+// +/- chord (and a three-finger tap) to ToggleMenu.
 bool IsActive();
 bool IsMenuOpen();
 void OpenMenu();
 void CloseMenu();
+void ToggleMenu();
 
 // True once after OnBoot refused a game, so the caller keeps DekUI's notice.
 bool ConsumeBootRefusal();

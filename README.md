@@ -7,7 +7,7 @@ emulator, which runs Vulkan on homebrew through
 [NXVK](https://github.com/PalindromicBreadLoaf/nxvk) (Mesa's NVK driver for the Switch).
 
 **Player guide:** [docs/switch/INSTALL.md](docs/switch/INSTALL.md) covers what you need, the
-first launch, and the settings-menu controls (three-finger tap; A/B/L/R/+ navigation).
+first launch, and the settings-menu controls (+ and − together; A/B/L/R navigation).
 
 > Early port: not yet tested on hardware by its authors.
 

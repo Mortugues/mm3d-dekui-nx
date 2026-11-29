@@ -722,7 +722,7 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
         const float alpha=1.f-fade*fade*(3.f-2.f*fade);
         if(alpha>0) {
 #ifdef __SWITCH__
-            constexpr const char* label="Tap with three fingers, or press + and - together, for DekUI settings";
+            constexpr const char* label="Press + and - together for DekUI settings";
 #else
             constexpr const char* label="Press F1 to access settings";
 #endif
@@ -1450,6 +1450,12 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
         }
         ImGui::Separator();
         if(ImGui::Button("Resume"))ToggleOverlay();
+#ifdef __SWITCH__
+        // + and - open this menu in Majora's Mask, so Dekopon's own quick menu is here.
+        ImGui::SameLine();
+        if(ImGui::Button("Emulator menu"))PlayerSettings::controls.store(true);
+        hover_help("Save states, controller mapping, cheats and exit to library");
+#endif
         ImGui::SameLine();
         if(ImGui::Button("Quit game"))ImGui::OpenPopup("Quit Dekui?");
         if(ImGui::BeginPopupModal("Quit Dekui?",nullptr,ImGuiWindowFlags_AlwaysAutoResize)) {

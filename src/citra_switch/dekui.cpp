@@ -378,6 +378,11 @@ void CloseMenu() {
     MM3D::overlay_visible.store(false);
 }
 
+void ToggleMenu() {
+    if (IsMenuOpen()) CloseMenu();
+    else OpenMenu();
+}
+
 FrameOutcome Update(const FrameInput& in) {
     FrameOutcome out;
     if (!IsActive() || in.blocked) {
@@ -400,15 +405,19 @@ FrameOutcome Update(const FrameInput& in) {
     }
 
     const bool open = IsMenuOpen();
-    if (open != s_was_open) {
+    const bool changed = open != s_was_open;
+    if (changed) {
         if (!open) ReleasePad();
         OnMenuVisibility(open, in.held);
         s_was_open = open;
     }
 
     if (open) {
-        RoutePad(in.buttons);
-        RouteTouch(in);
+        // Not on the opening frame: the buttons that opened the menu aren't menu input.
+        if (!changed) {
+            RoutePad(in.buttons);
+            RouteTouch(in);
+        }
         out.consumed = true;
     } else {
         if (s_suppress_mask && (in.held & s_suppress_mask) != 0) out.consumed = true;

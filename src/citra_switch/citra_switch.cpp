@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <string>
 #include <utility>
@@ -236,7 +237,33 @@ void RunGame(PadState& pad, const std::string& rom) {
             // The +/- chord toggles the in-game quick menu.
             constexpr u64 chord = HidNpadButton_Plus | HidNpadButton_Minus;
             const bool chord_edge = (held & chord) == chord && (prev_held & chord) != chord;
-            if (chord_edge) {
+            bool dekui_chord = false;
+#ifdef ENABLE_MM3D_PRESENTATION
+            if (SwitchFrontend::Dekui::IsActive()) {
+                // In Majora's Mask the chord belongs to DekUI's settings; Dekopon's quick menu
+                // is reached from there ("Emulator menu"). Hold back a lone + or - briefly
+                // so pressing one a moment before the other doesn't reach the game as
+                // Start/Select (Start opens the pause screen).
+                using Clock = std::chrono::steady_clock;
+                static Clock::time_point solo_deadline;
+                const u64 down = held & chord;
+                if (down != 0 && down != chord) {
+                    if ((prev_held & chord) == 0) {
+                        solo_deadline = Clock::now() + std::chrono::milliseconds(80);
+                    }
+                    if (Clock::now() < solo_deadline) {
+                        state.buttons &= ~(SwitchFrontend::ButtonMask(SwitchFrontend::InputButton::Start) |
+                                           SwitchFrontend::ButtonMask(SwitchFrontend::InputButton::Select));
+                    }
+                }
+                dekui_chord = chord_edge && !SwitchFrontend::IsQuickMenuOpen();
+            }
+#endif
+            if (dekui_chord) {
+#ifdef ENABLE_MM3D_PRESENTATION
+                SwitchFrontend::Dekui::ToggleMenu();
+#endif
+            } else if (chord_edge) {
 #ifdef ENABLE_MM3D_PRESENTATION
                 SwitchFrontend::Dekui::CloseMenu(); // one menu at a time
 #endif
@@ -247,9 +274,10 @@ void RunGame(PadState& pad, const std::string& rom) {
 
             bool dekui_consumed = false;
 #ifdef ENABLE_MM3D_PRESENTATION
-            // Three-finger tap opens DekUI's settings; while open they take the controls.
+            // + and - together (or a three-finger tap) open DekUI's settings; while open
+            // they take the controls.
             const SwitchFrontend::Dekui::FrameOutcome dekui = SwitchFrontend::Dekui::Update({
-                .blocked = menu_open || chord_edge,
+                .blocked = menu_open || (chord_edge && !dekui_chord),
                 .held = held,
                 .buttons =
                     {
@@ -265,7 +293,7 @@ void RunGame(PadState& pad, const std::string& rom) {
                         .scroll_right = (held & HidNpadButton_StickRRight) != 0,
                         .tab_previous = (held & HidNpadButton_L) != 0,
                         .tab_next = (held & HidNpadButton_R) != 0,
-                        .close = (held & HidNpadButton_Plus) != 0,
+                        // + alone doesn't close: it would race the +/- chord that toggles.
                     },
                 .touch_count = touch_count,
                 .touch_x = static_cast<float>(state.touch_x),

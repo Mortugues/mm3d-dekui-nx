@@ -31,9 +31,13 @@ DekUI keeps everything in `sdmc:/switch/dekui/`, separate from any Dekopon insta
 
 ## Opening DekUI's settings
 
-- **Handheld:** tap the screen with **three fingers**. Tap with three fingers again to close.
-- **Docked or handheld:** press **+ and − together** for the quick menu, then choose
-  **DekUI Settings**.
+Press **+ and − together** (Start and Select). Press them together again, or B, to close.
+A **three-finger tap** on the screen also opens and closes it.
+
+In Majora's Mask, + and − open DekUI's settings instead of Dekopon's quick menu. The quick
+menu (save states, controller mapping, cheats, exit to library) is the **Emulator menu**
+button at the bottom of DekUI's settings. A lone + or − reaches the game a moment late
+(80 ms), so pressing one slightly before the other doesn't open the pause screen.
 
 While the settings are open they take over the controls and the game receives no input:
 
@@ -44,7 +48,7 @@ While the settings are open they take over the controls and the game receives no
 | B | Back out of a drop-down, popup or edit; **at the top level, close the menu** |
 | L / R | Previous / next tab |
 | Right stick | Scroll |
-| + | Close the menu |
+| + and − together | Close the menu |
 
 Touch works too: **tap** to press a button, **hold** briefly then drag to move a slider,
 **swipe** to scroll.
@@ -57,8 +61,8 @@ option (off by default, so HUD changes preview live; note the in-game clock keep
 - Single-screen layout is enforced for Majora's Mask 3D; R3 layout cycling, screen swap and
   the touch pointer are disabled while it runs. Other games keep your layout.
 - The game's touchscreen is not used (as on desktop).
-- Controller mapping and cheats are in Dekopon's quick menu; DekUI's "Configure controller"
-  button opens it.
+- Controller mapping and cheats are in Dekopon's quick menu, opened by **Emulator menu** (or
+  DekUI's "Configure controller" button).
 - Async GPU emulation is turned off for Majora's Mask 3D: DekUI reads game state while
   drawing.
 - LSFG frame generation is not included; DekUI has its own 60 FPS interpolation.
