@@ -88,7 +88,7 @@ jobs:
           apt-get install -y --no-install-recommends git cmake ninja-build python3 ca-certificates
           dkp-pacman -Syu --noconfirm --needed \
             switch-freetype switch-libpng switch-bzip2 switch-zlib switch-curl \
-            switch-libjpeg-turbo switch-expat switch-ntfs-3g switch-lwext4
+            switch-libjpeg-turbo switch-ntfs-3g switch-lwext4
       - uses: actions/checkout@v6
         with:
           submodules: recursive
