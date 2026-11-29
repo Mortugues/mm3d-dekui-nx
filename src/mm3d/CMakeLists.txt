@@ -9,6 +9,10 @@ add_library(mm3d_imgui STATIC
 target_include_directories(mm3d_imgui SYSTEM PUBLIC ${MM3D_IMGUI_DIR})
 target_compile_definitions(mm3d_imgui PUBLIC IMGUI_IMPL_VULKAN_NO_PROTOTYPES)
 target_link_libraries(mm3d_imgui PUBLIC vulkan-headers)
+if (DEKOPON)
+    # Horizon has no fork/exec/waitpid; ImGui falls back to a no-op "open in shell".
+    target_compile_definitions(mm3d_imgui PRIVATE IMGUI_DISABLE_DEFAULT_SHELL_FUNCTIONS)
+endif()
 
 add_library(mm3d_overlay STATIC overlay.cpp overlay.h settings.cpp settings.h notebook.cpp notebook.h diagnostics.h trace.cpp trace.h shader_usage.cpp shader_usage.h texture_picker.cpp texture_picker.h)
 target_sources(mm3d_overlay PRIVATE prompt_layer.cpp prompt_layer.h camera_writer.cpp camera_writer.h scene_effects.cpp scene_effects.h)

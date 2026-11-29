@@ -19,7 +19,7 @@ env:
   # per commit, as Dekopon's build expects. Bump NXVK_REF to move to a newer driver.
   NXVK_REPO: https://github.com/PalindromicBreadLoaf/nxvk.git
   NXVK_REF: a5841f80f80567a15a27653ded53a50d565d28c9
-  NXVK_CACHE_VERSION: v1
+  NXVK_CACHE_VERSION: v2
 
 jobs:
   host-checks:
@@ -62,8 +62,24 @@ jobs:
           set -euo pipefail
           mkdir -p nxvk-out
           cd nxvk
+          # Meson writes thin archives that only reference the .o files in the build tree.
+          # Rewrite each one as a full archive so the tarball is self-contained, then make
+          # sure the driver entry point the emulator links against is really there.
+          sudo docker run --rm -v "$PWD:/work" -w /work nxvk bash -c '
+            set -euo pipefail
+            bin=/opt/devkitpro/devkitA64/bin
+            for a in $(find switch/build/cross/src -name "*.a"); do
+              if [ "$(head -c 7 "$a")" = "!<thin>" ]; then
+                printf "create %s.full\naddlib %s\nsave\nend\n" "$a" "$a" | "$bin/aarch64-none-elf-ar" -M
+                mv "$a.full" "$a"
+              fi
+            done
+            "$bin/aarch64-none-elf-nm" switch/build/cross/src/nouveau/vulkan/libnvk.a > /tmp/nvk.syms
+            grep " T vk_icdGetInstanceProcAddr$" /tmp/nvk.syms
+          '
           tar -cf ../nxvk-out/nxvk.tar switch/smoke/nvk_compat.c $(find switch/build/cross/src -name '*.a')
           tar -tf ../nxvk-out/nxvk.tar | grep -c '\.a$'
+          ls -l ../nxvk-out/nxvk.tar
       - uses: actions/upload-artifact@v7
         with:
           name: nxvk-archives
