@@ -12,6 +12,9 @@
 #include "citra_switch/applets/swkbd.h"
 #include "citra_switch/updater.h"
 #include "citra_switch/config.h"
+#ifdef ENABLE_MM3D_PRESENTATION
+#include "citra_switch/dekui.h"
+#endif
 #include "citra_switch/input.h"
 #include "citra_switch/menu.h"
 #include "citra_switch/overlay_menu.h"
@@ -174,7 +177,7 @@ SwitchFrontend::MotionState PollMotion(PadState& pad) {
 
 // Reads the pad into `state` and returns the raw buttons held mask.
 // Forwarding the state to the guest is left to the caller so it can withhold input while the quick menu is up.
-u64 PollInput(PadState& pad, SwitchFrontend::InputState& state) {
+u64 PollInput(PadState& pad, SwitchFrontend::InputState& state, int& touch_count) {
     padUpdate(&pad);
     const u64 held = padGetButtons(&pad);
     const HidAnalogStickState left = padGetStickPos(&pad, 0);
@@ -194,7 +197,9 @@ u64 PollInput(PadState& pad, SwitchFrontend::InputState& state) {
     }
 
     HidTouchScreenState touch{};
+    touch_count = 0;
     if (hidGetTouchScreenStates(&touch, 1) != 0 && touch.count > 0) {
+        touch_count = static_cast<int>(touch.count);
         state.touch_pressed = true;
         state.touch_x = touch.touches[0].x;
         state.touch_y = touch.touches[0].y;
@@ -222,7 +227,8 @@ void RunGame(PadState& pad, const std::string& rom) {
             SwitchFrontend::UpdateDisplayMode();
 
             SwitchFrontend::InputState state;
-            const u64 held = PollInput(pad, state);
+            int touch_count = 0;
+            const u64 held = PollInput(pad, state, touch_count);
             const u64 pressed = held & ~prev_held;
             // Emulator actions are edge-detected in the remappable InputButton space.
             const u64 input_pressed = state.buttons & ~prev_input;
@@ -231,14 +237,57 @@ void RunGame(PadState& pad, const std::string& rom) {
             constexpr u64 chord = HidNpadButton_Plus | HidNpadButton_Minus;
             const bool chord_edge = (held & chord) == chord && (prev_held & chord) != chord;
             if (chord_edge) {
+#ifdef ENABLE_MM3D_PRESENTATION
+                SwitchFrontend::Dekui::CloseMenu(); // one menu at a time
+#endif
                 SwitchFrontend::ToggleQuickMenu();
             }
 
             const bool menu_open = SwitchFrontend::IsQuickMenuOpen();
 
-            // While the menu is up the guest sees neutral input.
-            SwitchFrontend::UpdateInput(menu_open || chord_edge ? SwitchFrontend::InputState{}
-                                                                : state);
+            bool dekui_consumed = false;
+#ifdef ENABLE_MM3D_PRESENTATION
+            // Three-finger tap opens DekUI's settings; while open they take the controls.
+            const SwitchFrontend::Dekui::FrameOutcome dekui = SwitchFrontend::Dekui::Update({
+                .blocked = menu_open || chord_edge,
+                .held = held,
+                .buttons =
+                    {
+                        .confirm = (held & HidNpadButton_A) != 0,
+                        .back = (held & HidNpadButton_B) != 0,
+                        .up = (held & (HidNpadButton_Up | HidNpadButton_StickLUp)) != 0,
+                        .down = (held & (HidNpadButton_Down | HidNpadButton_StickLDown)) != 0,
+                        .left = (held & (HidNpadButton_Left | HidNpadButton_StickLLeft)) != 0,
+                        .right = (held & (HidNpadButton_Right | HidNpadButton_StickLRight)) != 0,
+                        .scroll_up = (held & HidNpadButton_StickRUp) != 0,
+                        .scroll_down = (held & HidNpadButton_StickRDown) != 0,
+                        .scroll_left = (held & HidNpadButton_StickRLeft) != 0,
+                        .scroll_right = (held & HidNpadButton_StickRRight) != 0,
+                        .tab_previous = (held & HidNpadButton_L) != 0,
+                        .tab_next = (held & HidNpadButton_R) != 0,
+                        .close = (held & HidNpadButton_Plus) != 0,
+                    },
+                .touch_count = touch_count,
+                .touch_x = static_cast<float>(state.touch_x),
+                .touch_y = static_cast<float>(state.touch_y),
+            });
+            if (dekui.exit_game) {
+                break;
+            }
+            if (dekui.open_quick_menu && !SwitchFrontend::IsQuickMenuOpen()) {
+                SwitchFrontend::OpenQuickMenu();
+            }
+            dekui_consumed = dekui.consumed;
+            if (SwitchFrontend::Dekui::IsActive()) {
+                // DekUI moves everything to the top screen; the game's touchscreen is unused.
+                state.touch_pressed = false;
+            }
+#endif
+
+            // While a menu is up the guest sees neutral input.
+            SwitchFrontend::UpdateInput(menu_open || chord_edge || dekui_consumed
+                                            ? SwitchFrontend::InputState{}
+                                            : state);
 
             if (menu_open && !chord_edge) {
                 const SwitchFrontend::MenuDirections dpad = SwitchFrontend::RotateMenuDirections({
@@ -267,24 +316,37 @@ void RunGame(PadState& pad, const std::string& rom) {
                     .page_prev = (pressed & HidNpadButton_ZL) != 0,
                     .page_next = (pressed & HidNpadButton_ZR) != 0,
                 };
-                if (SwitchFrontend::UpdateQuickMenu(nav) ==
-                    SwitchFrontend::QuickMenuAction::ExitGame) {
+                const SwitchFrontend::QuickMenuAction action = SwitchFrontend::UpdateQuickMenu(nav);
+                if (action == SwitchFrontend::QuickMenuAction::ExitGame) {
                     break;
                 }
-            } else if (!menu_open) {
+#ifdef ENABLE_MM3D_PRESENTATION
+                if (action == SwitchFrontend::QuickMenuAction::OpenDekuiSettings) {
+                    SwitchFrontend::Dekui::OpenMenu();
+                }
+#endif
+            } else if (!menu_open && !dekui_consumed) {
+                bool layout_controls = true;
+#ifdef ENABLE_MM3D_PRESENTATION
+                // DekUI's single-screen presentation needs the top-screen-only layout.
+                layout_controls = !SwitchFrontend::Dekui::IsActive();
+#endif
                 using SwitchFrontend::ButtonMask;
                 using SwitchFrontend::GetMapping;
                 using SwitchFrontend::MappableControl;
                 // The button bound to Cycle Screen Layout (R3 by default) steps the layout.
-                if ((input_pressed & ButtonMask(GetMapping(MappableControl::CycleLayout))) != 0) {
+                if (layout_controls &&
+                    (input_pressed & ButtonMask(GetMapping(MappableControl::CycleLayout))) != 0) {
                     SwitchFrontend::CycleScreenLayout();
                 }
                 // The button bound to Toggle Touch Pointer (L3 by default) toggles pointer mode.
-                if ((input_pressed & ButtonMask(GetMapping(MappableControl::TogglePointer))) != 0) {
+                if (layout_controls &&
+                    (input_pressed & ButtonMask(GetMapping(MappableControl::TogglePointer))) != 0) {
                     SwitchFrontend::TogglePointerMode();
                 }
                 // The button bound to Swap Screens (unbound by default) flips the two screens.
-                if ((input_pressed & ButtonMask(GetMapping(MappableControl::SwapScreens))) != 0) {
+                if (layout_controls &&
+                    (input_pressed & ButtonMask(GetMapping(MappableControl::SwapScreens))) != 0) {
                     SwitchFrontend::ToggleSwapScreens();
                 }
             }
@@ -315,7 +377,11 @@ void RunGame(PadState& pad, const std::string& rom) {
                          : "System-file setup stopped before all files were installed",
                 !complete);
         }
-    } else {
+    } else
+#ifdef ENABLE_MM3D_PRESENTATION
+        if (!SwitchFrontend::Dekui::ConsumeBootRefusal()) // keep DekUI's own reason
+#endif
+    {
         SwitchFrontend::SetMenuNotice("Couldn't launch. ROM not loadable");
     }
 
@@ -347,8 +413,10 @@ int main(int argc, char* argv[]) {
 
     // Resolve SD-card dirs and create folders/files if not present
     const int launch_count = SwitchFrontend::Bootstrap();
-    std::printf("FS & logging up (launch #%d). Logs are located at sdmc:/switch/dekopon/log/\n",
-                launch_count);
+#ifdef ENABLE_MM3D_PRESENTATION
+    SwitchFrontend::Dekui::Startup();
+#endif
+    std::printf("FS & logging up (launch #%d). Logs are located in the log/ folder\n", launch_count);
 
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     PadState pad;
@@ -374,10 +442,19 @@ int main(int argc, char* argv[]) {
         }
 
         if (!rom.empty()) {
+#ifdef ENABLE_MM3D_PRESENTATION
+            // First launch of Majora's Mask 3D builds DekUI's files from the game.
+            if (!SwitchFrontend::Dekui::PrepareBeforeLaunch(rom)) {
+                continue;
+            }
+#endif
             RunGame(pad, rom);
         }
     }
 
+#ifdef ENABLE_MM3D_PRESENTATION
+    SwitchFrontend::Dekui::Shutdown();
+#endif
     SwitchFrontend::ShutdownMenu();
     SwitchFrontend::ShutdownInput();
     StopSixAxis();

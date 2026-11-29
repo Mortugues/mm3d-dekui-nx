@@ -216,11 +216,20 @@ inline bool GlobMatch(std::string_view pattern, std::string_view name, bool icas
 }
 inline std::mt19937_64& Random() {
     static thread_local std::mt19937_64 engine{[] {
-        std::random_device device;
         const auto now = static_cast<std::uint64_t>(
             std::chrono::high_resolution_clock::now().time_since_epoch().count());
-        std::seed_seq seq{device(), device(), static_cast<unsigned>(now),
-                          static_cast<unsigned>(now >> 32)};
+        int stack_marker = 0;
+        const auto address = reinterpret_cast<std::uintptr_t>(&stack_marker);
+        unsigned entropy[2]{};
+        try {
+            // Can throw where the C library has no entropy source (newlib on Horizon).
+            std::random_device device;
+            entropy[0] = device();
+            entropy[1] = device();
+        } catch (...) {
+        }
+        std::seed_seq seq{entropy[0], entropy[1], static_cast<unsigned>(now),
+                          static_cast<unsigned>(now >> 32), static_cast<unsigned>(address)};
         return std::mt19937_64{seq};
     }()};
     return engine;

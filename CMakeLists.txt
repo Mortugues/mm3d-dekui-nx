@@ -163,10 +163,17 @@ option(ENABLE_SSE42 "Enable SSE4.2 optimizations on x86_64" ON)
 option(ENABLE_DEVELOPER_OPTIONS "Enable functionality targeted at emulator developers" OFF)
 
 option(ENABLE_MM3D_GAME_FOLDER "Require verified game/mm3d.cci and isolated portable MM3D setup" OFF)
-option(ENABLE_MM3D_PRESENTATION "Build the dedicated MM3D Vulkan developer presentation slice" OFF)
+# The Switch build of this tree is the DekUI port, so the MM3D layer is on by default there.
+if (DEKOPON)
+    set(DEFAULT_ENABLE_MM3D_PRESENTATION ON)
+else()
+    set(DEFAULT_ENABLE_MM3D_PRESENTATION OFF)
+endif()
+option(ENABLE_MM3D_PRESENTATION "Build the dedicated MM3D Vulkan developer presentation slice" ${DEFAULT_ENABLE_MM3D_PRESENTATION})
 if (ENABLE_MM3D_PRESENTATION)
-    if ((NOT ENABLE_QT AND NOT ANDROID) OR NOT ENABLE_VULKAN OR ENABLE_LIBRETRO)
-        message(FATAL_ERROR "MM3D presentation requires Vulkan and a Qt or Android frontend (not libretro)")
+    # Dekopon forces ENABLE_VULKAN later (via NXVK); that is re-checked after option resolution.
+    if ((NOT ENABLE_QT AND NOT ANDROID AND NOT DEKOPON) OR (NOT ENABLE_VULKAN AND NOT DEKOPON) OR ENABLE_LIBRETRO)
+        message(FATAL_ERROR "MM3D presentation requires Vulkan and a Qt, Android or Switch frontend (not libretro)")
     endif()
 endif()
 
@@ -258,7 +265,16 @@ if (DEKOPON)
 endif()
 
 # Frame generation borrows Lossless Scaling's interpolation chain.
-CMAKE_DEPENDENT_OPTION(ENABLE_LSFG "Enables LSFG frame generation" ON "DEKOPON AND ENABLE_VULKAN" OFF)
+# DekUI has its own 60 FPS interpolation and owns the presentation path, so LSFG frame
+# generation is not offered in MM3D builds.
+CMAKE_DEPENDENT_OPTION(ENABLE_LSFG "Enables LSFG frame generation" ON "DEKOPON AND ENABLE_VULKAN AND NOT ENABLE_MM3D_PRESENTATION" OFF)
+if (ENABLE_MM3D_PRESENTATION AND DEKOPON AND NOT ENABLE_VULKAN)
+    message(FATAL_ERROR "DekUI on Switch requires the Vulkan (NXVK) backend; disable ENABLE_DEKO3D")
+endif()
+if (ENABLE_MM3D_PRESENTATION AND (ANDROID OR DEKOPON))
+    # Console player builds: no editor, no desktop-only settings.
+    add_compile_definitions(MM3D_PLAYER_ONLY)
+endif()
 
 # Pass the following values to C++ land
 if (ENABLE_QT)

@@ -2447,6 +2447,14 @@ private:
     }
 
     void BeginUpdateCheck(UpdateCheckKind kind) {
+#ifdef ENABLE_MM3D_PRESENTATION
+        // Dekopon's updater would replace this build with stock Dekopon. DekUI builds are
+        // updated by copying a new dekui.nro.
+        if (kind != UpdateCheckKind::Silent) {
+            ShowNotice("Update DekUI by copying a new dekui.nro to the SD card", false);
+        }
+        return;
+#endif
         if (update_check_active || update_download_active) {
             if (kind != UpdateCheckKind::Silent) {
                 ShowNotice("An update operation is already running", false);

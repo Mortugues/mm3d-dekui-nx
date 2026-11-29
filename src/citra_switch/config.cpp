@@ -31,9 +31,18 @@
 
 namespace {
 
+#ifdef ENABLE_MM3D_PRESENTATION
+// DekUI keeps its own folder so it never shares settings or mods with a Dekopon install.
+constexpr const char* kDefaultUserDir = "sdmc:/switch/dekui/";
+#else
 constexpr const char* kDefaultUserDir = "sdmc:/switch/dekopon/";
+#endif
 
+#ifdef ENABLE_MM3D_PRESENTATION
+constexpr const char* kUserDirPointer = "sdmc:/switch/dekui/user_dir.txt";
+#else
 constexpr const char* kUserDirPointer = "sdmc:/switch/dekopon/user_dir.txt";
+#endif
 
 std::string WithTrailingSlash(std::string path) {
     if (!path.empty() && path.back() != '/') {

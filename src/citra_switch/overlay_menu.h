@@ -12,6 +12,7 @@ enum class QuickMenuAction {
     None,
     Close,
     ExitGame,
+    OpenDekuiSettings, // DekUI builds: the caller opens DekUI's settings menu
 };
 
 // One frame of navigation.

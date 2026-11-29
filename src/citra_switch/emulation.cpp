@@ -33,6 +33,9 @@
 #include "video_core/overlay.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_base.h"
+#ifdef ENABLE_MM3D_PRESENTATION
+#include "citra_switch/dekui.h"
+#endif
 
 namespace SwitchFrontend {
 
@@ -292,6 +295,9 @@ void EmuThread(std::string path) {
 
     LOG_INFO(Frontend, "Emulation started (program id {:016X})", program_id);
     while (!s_stop) {
+#ifdef ENABLE_MM3D_PRESENTATION
+        Dekui::OnEmuThreadStep();
+#endif
         if (s_layout_update_pending.exchange(false, std::memory_order_acq_rel)) {
             system.GPU().UpdateCurrentFramebufferLayout();
             Core::PerfStats::game_frames_updated = true;
@@ -358,6 +364,11 @@ bool BootRom(const std::string& rom_arg) {
         app_loader->ReadProgramId(settings_program_id);
     }
     ApplyPerGameConfig(settings_program_id);
+#ifdef ENABLE_MM3D_PRESENTATION
+    if (!Dekui::OnBoot(settings_program_id, path)) {
+        return false;
+    }
+#endif
 
     system.ApplySettings();
     Settings::LogSettings();
@@ -669,6 +680,9 @@ void StopRom() {
     }
     system.EjectCartridge();
     ClearPerGameConfig();
+#ifdef ENABLE_MM3D_PRESENTATION
+    Dekui::OnStop();
+#endif
 }
 
 } // namespace SwitchFrontend

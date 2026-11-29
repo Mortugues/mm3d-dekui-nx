@@ -14,6 +14,9 @@
 #include "citra_switch/config.h"
 #include "citra_switch/menu_data.h"
 #include "citra_switch/overlay_menu.h"
+#ifdef ENABLE_MM3D_PRESENTATION
+#include "citra_switch/dekui.h"
+#endif
 #include "citra_switch/settings_menu.h"
 #include "core/cheats/cheat_base.h"
 #include "core/cheats/cheats.h"
@@ -52,6 +55,7 @@ enum class Item {
     ClearCamera,
     Resume,
     ExitGame,
+    DekuiSettings,
 };
 
 struct Row {
@@ -329,6 +333,12 @@ void PersistCheats() {
 // Rebuilds the visible rows for the active page and keeps the cursor in range.
 void BuildHomeRows() {
     s_rows.push_back({Item::Resume});
+#ifdef ENABLE_MM3D_PRESENTATION
+    // Docked play has no touchscreen for the three-finger tap, so DekUI is reachable here.
+    if (Dekui::IsActive()) {
+        s_rows.push_back({Item::DekuiSettings});
+    }
+#endif
     s_rows.push_back({Item::ExitGame});
     s_rows.push_back({Item::SaveHere});
     s_rows.push_back({Item::LoadHere});
@@ -483,6 +493,8 @@ std::string Label(const Row& row) {
         return "Resume Game";
     case Item::ExitGame:
         return "Exit to Library";
+    case Item::DekuiSettings:
+        return "DekUI Settings";
     }
     return "";
 }
@@ -933,6 +945,10 @@ QuickMenuAction UpdateQuickMenu(const QuickMenuNav& nav) {
         if (row.item == Item::ExitGame) {
             CloseQuickMenu();
             return QuickMenuAction::ExitGame;
+        }
+        if (row.item == Item::DekuiSettings) {
+            CloseQuickMenu();
+            return QuickMenuAction::OpenDekuiSettings;
         }
         Activate(row);
         changed = true;

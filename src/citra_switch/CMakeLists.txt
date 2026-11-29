@@ -56,6 +56,12 @@ if (NOT ENABLE_VULKAN)
     target_sources(citra_switch PRIVATE horizon_libc_compat.cpp)
 endif()
 
+if (ENABLE_MM3D_PRESENTATION)
+    # DekUI: first-launch setup and the settings menu's console controls.
+    target_sources(citra_switch PRIVATE dekui.cpp dekui.h dekui_nx.cpp dekui_nx.h dekui_setup.cpp dekui_setup.h)
+    target_link_libraries(citra_switch PRIVATE json-headers)
+endif()
+
 # oaknut_horizon_jit is pulled in transitively via oaknut
 target_link_libraries(citra_switch PRIVATE citra_core citra_common inih usbhsfs)
 
@@ -106,11 +112,37 @@ if (ENABLE_VULKAN)
     target_link_libraries(citra_switch PRIVATE nxvk)
 endif()
 
-nx_generate_nacp(OUTPUT dekopon.nacp
-    NAME "Dekopon"
-    AUTHOR "Azahar Team \& PalindromicBreadLoaf"
-    VERSION "${DEKOPON_VERSION}"
-)
+if (ENABLE_MM3D_PRESENTATION)
+    file(READ "${PROJECT_SOURCE_DIR}/resources/mm3d/release-version.txt" DEKUI_VERSION)
+    string(STRIP "${DEKUI_VERSION}" DEKUI_VERSION)
+    set(NRO_NAME dekui)
+    nx_generate_nacp(OUTPUT ${NRO_NAME}.nacp
+        NAME "DekUI"
+        AUTHOR "tgacquin, PalindromicBreadLoaf \& Azahar Team"
+        VERSION "${DEKUI_VERSION}-switch"
+    )
+
+    # DekUI's defaults, setup recipe and Project Restoration files ride in the .nro's
+    # romfs (read at romfs:/dekui/). No game data: setup rebuilds it from the player's game.
+    set(DEKUI_ROMFS_DIR "${CMAKE_CURRENT_BINARY_DIR}/dekui_romfs")
+    set(DEKUI_RES "${PROJECT_SOURCE_DIR}/resources/mm3d")
+    file(REMOVE_RECURSE "${DEKUI_ROMFS_DIR}")
+    file(COPY "${DEKUI_RES}/defaults/" DESTINATION "${DEKUI_ROMFS_DIR}/dekui/defaults")
+    file(COPY "${DEKUI_RES}/supported-rom.json" "${DEKUI_RES}/android-layout-recipe.json"
+              "${DEKUI_RES}/setup-fingerprints.json" DESTINATION "${DEKUI_ROMFS_DIR}/dekui/setup")
+    file(COPY "${DEKUI_RES}/project-restoration/" DESTINATION "${DEKUI_ROMFS_DIR}/dekui/setup/project-restoration"
+         PATTERN "SOURCE.tar.gz" EXCLUDE)
+    file(GLOB_RECURSE DEKUI_ROMFS_FILES "${DEKUI_ROMFS_DIR}/*")
+    dkp_add_asset_target(dekui_romfs "${DEKUI_ROMFS_DIR}")
+    set_property(TARGET dekui_romfs APPEND PROPERTY DKP_ASSET_FILES ${DEKUI_ROMFS_FILES})
+else()
+    set(NRO_NAME dekopon)
+    nx_generate_nacp(OUTPUT ${NRO_NAME}.nacp
+        NAME "Dekopon"
+        AUTHOR "Azahar Team \& PalindromicBreadLoaf"
+        VERSION "${DEKOPON_VERSION}"
+    )
+endif()
 
 # Compile deko3d shaders with uam and pack them into the romfs.
 # Do note that the Deko3D backend was never finished and currently isn't planned to be.
@@ -154,10 +186,17 @@ if (ENABLE_DEKO3D)
         ICON "${CMAKE_CURRENT_SOURCE_DIR}/icon.jpg"
         ROMFS dekopon_romfs
     )
+elseif (ENABLE_MM3D_PRESENTATION)
+    nx_create_nro(citra_switch
+        OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${NRO_NAME}.nro"
+        NACP "${CMAKE_CURRENT_BINARY_DIR}/${NRO_NAME}.nacp"
+        ICON "${CMAKE_CURRENT_SOURCE_DIR}/icon.jpg"
+        ROMFS dekui_romfs
+    )
 else()
     nx_create_nro(citra_switch
-        OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dekopon.nro"
-        NACP "${CMAKE_CURRENT_BINARY_DIR}/dekopon.nacp"
+        OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${NRO_NAME}.nro"
+        NACP "${CMAKE_CURRENT_BINARY_DIR}/${NRO_NAME}.nacp"
         ICON "${CMAKE_CURRENT_SOURCE_DIR}/icon.jpg"
     )
 endif()

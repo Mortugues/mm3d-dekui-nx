@@ -15,9 +15,19 @@ target_sources(mm3d_overlay PRIVATE prompt_layer.cpp prompt_layer.h camera_write
 target_sources(mm3d_overlay PRIVATE link_pose_capture.cpp link_pose_capture.h effect_capture.cpp effect_capture.h)
 target_sources(mm3d_overlay PRIVATE profiles.cpp profiles.h classic_saving.cpp classic_saving.h)
 target_sources(mm3d_overlay PRIVATE translation.cpp translation.h)
-target_link_libraries(mm3d_overlay PUBLIC mm3d_imgui PRIVATE citra_common Qt6::Core nihstro-headers)
+if (DEKOPON)
+    # No Qt on Switch homebrew: a header-only stand-in provides the Qt Core subset the
+    # mod uses. PUBLIC so core/video_core sources that include mod headers see it too.
+    add_library(mm3d_qt_compat INTERFACE)
+    target_include_directories(mm3d_qt_compat INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/qt_compat")
+    target_compile_definitions(mm3d_qt_compat INTERFACE MM3D_QT_COMPAT)
+    target_link_libraries(mm3d_qt_compat INTERFACE json-headers)
+    target_link_libraries(mm3d_overlay PUBLIC mm3d_imgui mm3d_qt_compat PRIVATE citra_common nihstro-headers)
+else()
+    target_link_libraries(mm3d_overlay PUBLIC mm3d_imgui PRIVATE citra_common Qt6::Core nihstro-headers)
+endif()
 
-if (ANDROID)
+if (ANDROID OR DEKOPON)
     # Desktop test executables and window fixtures do not belong in the APK.
     return()
 endif()
