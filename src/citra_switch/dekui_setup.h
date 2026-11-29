@@ -29,6 +29,21 @@ using Progress = std::function<void(const char* stage, double fraction)>;
 // Title ID from an NCSD (.3ds/.cci) header, or nullopt when the file is not one.
 std::optional<std::uint64_t> ReadCartTitleId(const std::string& path);
 
+enum class GameCheck {
+    OtherGame,     // not an NCSD image of Majora's Mask 3D (USA)
+    Usable,        // headers match the supported dump; the full hash runs at setup
+    Encrypted,     // right game, still encrypted
+    WrongRevision, // right title, different main partition (another revision)
+    Damaged,       // right title, but the file is cut short or its headers are broken
+};
+
+// Header-only look at a cartridge dump: a few small reads, no hashing. `expected_bytes` is
+// the supported main partition size from supported-rom.json.
+GameCheck QuickCheckGame(const std::string& path, std::uint64_t expected_bytes);
+
+// The supported main partition size from supported-rom.json, or 0 when it can't be read.
+std::uint64_t ExpectedPartitionBytes(const SetupLocations& where);
+
 // True when the files were built for this exact game file and are all still present.
 bool GameFilesReady(const std::string& rom, const SetupLocations& where);
 

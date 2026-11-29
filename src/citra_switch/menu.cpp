@@ -4340,4 +4340,128 @@ void ShutdownMenu() {
     g_font.Shutdown();
 }
 
+#ifdef ENABLE_MM3D_PRESENTATION
+namespace {
+
+std::vector<std::string> WrapLine(const std::string& text, int size, int max_w) {
+    std::vector<std::string> out;
+    std::string line;
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        const std::size_t space = std::min(text.find(' ', pos), text.size());
+        if (space > pos) {
+            const std::string word = text.substr(pos, space - pos);
+            const std::string candidate = line.empty() ? word : line + ' ' + word;
+            if (!line.empty() && g_font.Measure(candidate, size) > max_w) {
+                out.push_back(std::move(line));
+                line = word;
+            } else {
+                line = candidate;
+            }
+        }
+        pos = space + 1;
+    }
+    if (!line.empty()) out.push_back(std::move(line));
+    return out;
+}
+
+void DrawDekuiScreen(Canvas& c, const Dekui::StartScreen& screen, const std::string& note) {
+    c.Clear(kColBg);
+    g_font.Draw(c, 48, CenterBaseline(0, 76, 30), "DekUI", 30, kColText);
+    constexpr const char* kSubtitle = "Majora's Mask 3D";
+    g_font.Draw(c, kPanelW - 48 - g_font.Measure(kSubtitle, 20), CenterBaseline(0, 76, 20),
+                kSubtitle, 20, kColTextDim);
+    c.FillRect(0, 75, kPanelW, 1, kColRail);
+
+    constexpr int kCardX = 120, kCardY = 120, kCardW = kPanelW - 2 * kCardX, kCardH = 440;
+    constexpr int kPad = 44, kBody = 20, kLineH = 30;
+    const int text_w = kCardW - 2 * kPad;
+    c.FillRoundRect(kCardX, kCardY, kCardW, kCardH, 16, kColSurface);
+    g_font.Draw(c, kCardX + kPad, kCardY + 62, g_font.Truncate(screen.heading, 28, text_w), 28,
+                kColText);
+    int baseline = kCardY + 122;
+    const int bottom = kCardY + kCardH - 28;
+    for (const Dekui::StartLine& line : screen.lines) {
+        if (line.highlight) {
+            // Paths keep their end (the file name) when they don't fit.
+            if (baseline <= bottom) {
+                g_font.Draw(c, kCardX + kPad, baseline,
+                            g_font.TruncateFront(line.text, kBody, text_w), kBody, kColAccent);
+            }
+            baseline += kLineH;
+        } else {
+            for (const std::string& wrapped : WrapLine(line.text, kBody, text_w)) {
+                if (baseline <= bottom) {
+                    g_font.Draw(c, kCardX + kPad, baseline, wrapped, kBody, kColText);
+                }
+                baseline += kLineH;
+            }
+        }
+        baseline += 10; // paragraph gap
+    }
+    if (!note.empty()) {
+        const int w = g_font.Measure(note, 18);
+        g_font.Draw(c, (kPanelW - w) / 2, kCardY + kCardH + 40, note, 18, kColTextDim);
+    }
+
+    constexpr int kBarH = 56;
+    c.FillRect(0, kPanelH - kBarH, kPanelW, kBarH, kColHintBar);
+    int x = 48;
+    const int y = kPanelH - kBarH + (kBarH - 26) / 2;
+    x += DrawHint(c, x, y, "A", "Look again") + 28;
+    x += DrawHint(c, x, y, "X", "Game library") + 28;
+    DrawHint(c, x, y, "B", "Exit");
+}
+
+} // namespace
+
+DekuiScreenChoice RunDekuiScreen(PadState& pad, const Dekui::StartScreen& screen,
+                                 const std::string& note) {
+    if (!g_font.Init()) {
+        return DekuiScreenChoice::Library; // which reports the missing font itself
+    }
+    Canvas canvas;
+    canvas.Resize(kPanelW, kPanelH);
+    DrawDekuiScreen(canvas, screen, note);
+
+    Framebuffer fb{};
+    framebufferCreate(&fb, nwindowGetDefault(), kPanelW, kPanelH, PIXEL_FORMAT_RGBA_8888, 2);
+    framebufferMakeLinear(&fb);
+
+    // Buttons already down (A from launching the app, say) must be let go first.
+    padUpdate(&pad);
+    u64 prev = padGetButtons(&pad);
+    DekuiScreenChoice choice = DekuiScreenChoice::Exit;
+    while (appletMainLoop()) {
+        padUpdate(&pad);
+        const u64 held = padGetButtons(&pad);
+        const u64 down = held & ~prev;
+        prev = held;
+        if (down & HidNpadButton_A) {
+            choice = DekuiScreenChoice::Retry;
+            break;
+        }
+        if (down & HidNpadButton_X) {
+            choice = DekuiScreenChoice::Library;
+            break;
+        }
+        if (down & HidNpadButton_B) {
+            choice = DekuiScreenChoice::Exit;
+            break;
+        }
+        u32 pitch = 0;
+        auto* dst = static_cast<u32*>(framebufferBegin(&fb, &pitch));
+        const u32* src = canvas.Data();
+        for (int y = 0; y < kPanelH; ++y) {
+            std::memcpy(reinterpret_cast<u8*>(dst) + static_cast<std::size_t>(y) * pitch,
+                        src + static_cast<std::size_t>(y) * kPanelW,
+                        static_cast<std::size_t>(kPanelW) * sizeof(u32));
+        }
+        framebufferEnd(&fb);
+    }
+    framebufferClose(&fb);
+    return choice;
+}
+#endif
+
 } // namespace SwitchFrontend

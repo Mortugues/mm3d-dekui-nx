@@ -542,6 +542,29 @@ std::optional<std::uint64_t> ReadCartTitleId(const std::string& path) {
     return LE64(id);
 }
 
+GameCheck QuickCheckGame(const std::string& path, std::uint64_t expected_bytes) {
+    Reader r(path);
+    std::uint8_t id[8];
+    if (!r.Ok() || !r.Magic(0x100, "NCSD") || !r.Read(0x108, id, 8) || LE64(id) != kTitleId)
+        return GameCheck::OtherGame;
+    const auto base_units = r.U32(0x120), length_units = r.U32(0x124);
+    if (!base_units || !length_units) return GameCheck::Damaged;
+    const std::uint64_t base = std::uint64_t{*base_units} * 512;
+    const std::uint64_t length = std::uint64_t{*length_units} * 512;
+    if (base < 512 || !r.Magic(base + 0x100, "NCCH")) return GameCheck::Damaged;
+    if (expected_bytes != 0 && length != expected_bytes) return GameCheck::WrongRevision;
+    std::uint8_t flags = 0;
+    if (!r.Read(base + 0x18F, &flags, 1)) return GameCheck::Damaged;
+    if ((flags & 4) == 0) return GameCheck::Encrypted;
+    if (r.Size() < base + length) return GameCheck::Damaged;
+    return GameCheck::Usable;
+}
+
+std::uint64_t ExpectedPartitionBytes(const SetupLocations& where) {
+    const auto expected = ReadJson(fs::path(where.assets) / "supported-rom.json");
+    return expected ? expected->value("main_partition_bytes", std::uint64_t{0}) : 0;
+}
+
 bool GameFilesReady(const std::string& rom, const SetupLocations& where) {
     const auto marker = ReadJson(fs::path(where.mods) / kMarker);
     const auto recipe = ReadJson(fs::path(where.assets) / "android-layout-recipe.json");

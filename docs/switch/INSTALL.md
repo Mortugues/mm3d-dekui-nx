@@ -18,14 +18,27 @@ DekUI's single-screen Majora's Mask 3D, running natively on a Switch with homebr
 ## Install
 
 1. Copy `dekui.nro` to `sdmc:/switch/dekui/dekui.nro`.
-2. Copy your game to `sdmc:/switch/dekui/roms/` (any file name).
+2. Copy your game to `sdmc:/switch/dekui/roms/` (any file name). DekUI also finds it in
+   `sdmc:/switch/dekopon/roms/`, `sdmc:/roms/`, `sdmc:/3ds/`, next to `dekui.nro`, or at
+   the top of the SD card.
 3. Start the Homebrew Menu **through a game** (hold **R** while launching any game), not
    from the Album. General homebrew advice: emulators need the full memory that mode gives.
-4. Open **DekUI** and pick Majora's Mask 3D.
+4. Open **DekUI**. Like desktop DekUI, it goes straight into Majora's Mask 3D.
 
 The first launch checks your game and builds DekUI's files from it. A progress screen
 shows while this runs (about a minute); later launches start immediately. Nothing from the
 game is uploaded or shipped: DekUI's files are rebuilt from your own copy and verified.
+
+## Starting and quitting
+
+- If DekUI can't use your game, it says why instead of starting: not found, encrypted,
+  compressed, a different version, or an incomplete copy, with the file it looked at.
+  **A** looks again, **X** opens the game library, **B** exits.
+- Quitting from DekUI's settings, or **Quit DekUI** in the Emulator menu, closes the app,
+  as quitting desktop DekUI does.
+- **Hold L** while DekUI starts to open Dekopon's game library instead (other games,
+  emulator-wide options). In the library, **+ and − together close the app**: that is
+  Dekopon's exit shortcut, shown at the bottom of its screen.
 
 DekUI keeps everything in `sdmc:/switch/dekui/`, separate from any Dekopon install.
 
@@ -35,7 +48,7 @@ Press **+ and − together** (Start and Select). Press them together again, or B
 A **three-finger tap** on the screen also opens and closes it.
 
 In Majora's Mask, + and − open DekUI's settings instead of Dekopon's quick menu. The quick
-menu (save states, controller mapping, cheats, exit to library) is the **Emulator menu**
+menu (save states, controller mapping, cheats, quit) is the **Emulator menu**
 button at the bottom of DekUI's settings. A lone + or − reaches the game a moment late
 (80 ms), so pressing one slightly before the other doesn't open the pause screen.
 

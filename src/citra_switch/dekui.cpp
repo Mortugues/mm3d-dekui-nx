@@ -3,12 +3,16 @@
 
 #include "citra_switch/dekui.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <memory>
+#include <utility>
+
+#include <fmt/format.h>
 
 #include "citra_switch/config.h"
 #include "citra_switch/dekui_nx.h"
@@ -18,8 +22,10 @@
 #include "common/file_util.h"
 #include "common/logging/log.h"
 #include "common/settings.h"
+#include "common/string_util.h"
 #include "core/core.h"
 #include "core/hle/service/cfg/cfg.h"
+#include "core/loader/loader.h"
 #include "mm3d/diagnostics.h"
 #include "mm3d/player_settings_bridge.h"
 
@@ -71,6 +77,97 @@ struct TouchState {
     return {kAssets,
             FileUtil::GetUserPath(FileUtil::UserPath::LoadDir) + "mods/0004000000125500/",
             FileUtil::GetUserPath(FileUtil::UserPath::ConfigDir) + "mm3d-original/"};
+}
+
+// --- Finding the game ----------------------------------------------------------------
+
+std::string s_setup_error;  // why the last PrepareBeforeLaunch failed
+bool s_home_session{};
+
+std::string RememberedGameFile() {
+    return FileUtil::GetUserPath(FileUtil::UserPath::ConfigDir) + "dekui-game.txt";
+}
+
+void RememberGame(const std::string& rom) {
+    std::string current;
+    FileUtil::ReadFileToString(true, RememberedGameFile(), current);
+    if (current != rom) FileUtil::WriteStringToFile(true, RememberedGameFile(), rom);
+}
+
+std::string Slash(std::string dir) {
+    if (!dir.empty() && dir.back() != '/') dir.push_back('/');
+    return dir;
+}
+
+std::string Extension(const std::string& name) {
+    const auto dot = name.rfind('.');
+    return dot == std::string::npos ? std::string{} : Common::ToLower(name.substr(dot));
+}
+
+// Best problem first: a usable dump wins, then the most fixable reason it isn't.
+enum class Finding { Usable, Encrypted, Compressed, WrongRevision, Damaged, None };
+
+struct SearchState {
+    std::uint64_t expected_bytes{};
+    std::string best_path;
+    Finding best{Finding::None};
+    int other_games{}; // 3DS cartridge dumps that aren't Majora's Mask 3D (USA)
+};
+
+void Consider(SearchState& s, const std::string& path, Finding f) {
+    if (f < s.best) {
+        s.best = f;
+        s.best_path = path;
+    }
+}
+
+void Classify(SearchState& s, const std::string& path) {
+    const std::string ext = Extension(path);
+    if (ext == ".3ds" || ext == ".cci") {
+        switch (::Dekui::QuickCheckGame(path, s.expected_bytes)) {
+        case ::Dekui::GameCheck::Usable: Consider(s, path, Finding::Usable); break;
+        case ::Dekui::GameCheck::Encrypted: Consider(s, path, Finding::Encrypted); break;
+        case ::Dekui::GameCheck::WrongRevision: Consider(s, path, Finding::WrongRevision); break;
+        case ::Dekui::GameCheck::Damaged: Consider(s, path, Finding::Damaged); break;
+        case ::Dekui::GameCheck::OtherGame: ++s.other_games; break;
+        }
+    } else if (ext == ".zcci") {
+        // Compressed by Azahar: the loader reads through the compression for the title ID.
+        const auto loader = Loader::GetLoader(path);
+        u64 program_id = 0;
+        if (loader && loader->ReadProgramId(program_id) == Loader::ResultStatus::Success &&
+            program_id == ::Dekui::kTitleId) {
+            Consider(s, path, Finding::Compressed);
+        } else {
+            ++s.other_games;
+        }
+    }
+}
+
+void Search(SearchState& s, const std::string& dir, int depth_left) {
+    FileUtil::ForeachDirectoryEntry(
+        nullptr, dir,
+        [&s, depth_left](u64*, const std::string& parent, const std::string& name) {
+            if (s.best == Finding::Usable) return false;
+            const std::string path = parent + name;
+            const std::string ext = Extension(name);
+            // Extension first: a big folder of other consoles' games shouldn't cost a
+            // file-system lookup per entry.
+            if (ext == ".3ds" || ext == ".cci" || ext == ".zcci") {
+                if (!FileUtil::IsDirectory(path)) Classify(s, path);
+            } else if (depth_left > 0 && name.front() != '.' && name != "Nintendo" &&
+                       FileUtil::IsDirectory(path)) {
+                Search(s, path + "/", depth_left - 1);
+            }
+            return true;
+        });
+}
+
+StartLine Text(std::string text) {
+    return {std::move(text), false};
+}
+StartLine PathLine(std::string text) {
+    return {std::move(text), true};
 }
 
 void SetPad(MM3D::PadButton button, bool down) { MM3D::PadInput(button, down); }
@@ -244,12 +341,121 @@ void Shutdown() {
     DekuiNx::UnloadSystemFont();
 }
 
+GameSearch FindGame() {
+    SearchState s;
+    s.expected_bytes = ::Dekui::ExpectedPartitionBytes(Locations());
+
+    // The game used last time, when it is still there.
+    std::string remembered;
+    FileUtil::ReadFileToString(true, RememberedGameFile(), remembered);
+    remembered = Common::StripSpaces(remembered);
+    if (!remembered.empty() && FileUtil::Exists(remembered)) Classify(s, remembered);
+
+    const std::string user_dir = Slash(FileUtil::GetUserPath(FileUtil::UserPath::UserDir));
+    const SwitchPaths& paths = GetPaths();
+    const std::string roms_dir = Slash(paths.roms_dir.empty() ? user_dir + "roms/" : paths.roms_dir);
+    // Folder, how many levels below it to look. Game folders first, then the usual places.
+    const std::vector<std::pair<std::string, int>> places{
+        {roms_dir, 3},
+        {Slash(paths.roms_dir_2), 3},
+        {user_dir, 0}, // next to dekui.nro
+        {"sdmc:/switch/dekopon/roms/", 3},
+        {"sdmc:/roms/", 3},
+        {"sdmc:/3ds/", 2},
+        {"sdmc:/", 0},
+    };
+    std::vector<std::string> done;
+    for (const auto& [dir, depth] : places) {
+        if (s.best == Finding::Usable) break;
+        if (dir.empty() || std::find(done.begin(), done.end(), dir) != done.end()) continue;
+        done.push_back(dir);
+        Search(s, dir, depth);
+    }
+    LOG_INFO(Frontend, "DekUI game search: finding {} at '{}', {} other 3DS games",
+             static_cast<int>(s.best), s.best_path, s.other_games);
+
+    GameSearch out;
+    StartScreen& screen = out.screen;
+    switch (s.best) {
+    case Finding::Usable:
+        out.game = s.best_path;
+        return out;
+    case Finding::Encrypted:
+        screen.heading = "Your copy of Majora's Mask 3D is encrypted";
+        screen.lines = {Text("DekUI found the game here:"), PathLine(s.best_path),
+                        Text("but it can only use a decrypted dump. On a 3DS with GodMode9, select "
+                             "the file, choose NCSD image options, then Decrypt file, and copy the "
+                             "decrypted file to the SD card instead.")};
+        break;
+    case Finding::Compressed:
+        screen.heading = "Your copy of Majora's Mask 3D is compressed";
+        screen.lines = {Text("DekUI found the game here:"), PathLine(s.best_path),
+                        Text("but it needs the uncompressed .cci or .3ds file. Copy that one to "
+                             "the SD card instead.")};
+        break;
+    case Finding::WrongRevision:
+        screen.heading = "This is a different version of Majora's Mask 3D";
+        screen.lines = {Text("DekUI found the game here:"), PathLine(s.best_path),
+                        Text("but it only supports the USA release, version 1.1, as desktop "
+                             "DekUI does.")};
+        break;
+    case Finding::Damaged:
+        screen.heading = "Your copy of Majora's Mask 3D looks incomplete";
+        screen.lines = {Text("DekUI found the game here:"), PathLine(s.best_path),
+                        Text("but the file is shorter than it should be or its header is broken. "
+                             "Copy it to the SD card again.")};
+        break;
+    case Finding::None:
+        screen.heading = "Majora's Mask 3D wasn't found";
+        screen.lines = {Text("Copy your decrypted Majora's Mask 3D (USA, version 1.1) .cci or "
+                             ".3ds file to:"),
+                        PathLine(roms_dir),
+                        Text("DekUI also looked in sdmc:/switch/dekopon/roms/, sdmc:/roms/, "
+                             "sdmc:/3ds/ and the top of the SD card.")};
+        if (s.other_games > 0) {
+            screen.lines.push_back(
+                Text(fmt::format("It found {} other 3DS game file{}, but none is the USA "
+                                 "version of Majora's Mask 3D.",
+                                 s.other_games, s.other_games == 1 ? "" : "s")));
+        }
+        break;
+    }
+    return out;
+}
+
+StartScreen LaunchFailedScreen(const std::string& rom) {
+    StartScreen screen;
+    if (!s_setup_error.empty()) {
+        screen.heading = "DekUI couldn't use this copy of Majora's Mask 3D";
+        screen.lines = {Text(s_setup_error), PathLine(rom)};
+        return screen;
+    }
+    screen.heading = "Majora's Mask 3D didn't start";
+    screen.lines = {Text("The emulator couldn't boot:"), PathLine(rom),
+                    Text("Details are in the newest file in this folder. Send it along if this "
+                         "keeps happening:"),
+                    PathLine(Slash(FileUtil::GetUserPath(FileUtil::UserPath::LogDir)))};
+    return screen;
+}
+
+void SetHomeSession(bool home) {
+    s_home_session = home;
+}
+
+bool IsHomeSession() {
+    return s_home_session;
+}
+
 bool PrepareBeforeLaunch(const std::string& rom) {
+    s_setup_error.clear();
     if (rom.empty() || rom.find("://") != std::string::npos) return true;
     const auto title = ::Dekui::ReadCartTitleId(rom);
     if (!title || *title != ::Dekui::kTitleId) return true; // other games, or formats BootRom checks
     const auto where = Locations();
-    if (::Dekui::GameFilesReady(rom, where)) return true;
+    if (::Dekui::GameFilesReady(rom, where)) {
+        RememberGame(rom);
+        return true;
+    }
 
     std::string error;
     bool ok;
@@ -261,9 +467,11 @@ bool PrepareBeforeLaunch(const std::string& rom) {
     if (!ok) {
         LOG_ERROR(Frontend, "DekUI setup failed for {}: {}", rom, error);
         SetMenuNotice("DekUI: " + error, true);
+        s_setup_error = error;
         return false;
     }
     LOG_INFO(Frontend, "DekUI files prepared from {}", rom);
+    RememberGame(rom);
     return true;
 }
 

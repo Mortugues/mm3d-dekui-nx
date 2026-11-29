@@ -7,6 +7,10 @@
 #include <string>
 #include <switch.h>
 
+#ifdef ENABLE_MM3D_PRESENTATION
+#include "citra_switch/dekui.h"
+#endif
+
 // The console UI.
 namespace SwitchFrontend {
 
@@ -29,5 +33,19 @@ void SetMenuNotice(const std::string& text, bool error = true);
 
 // Frees the font and shared-font resources cached across RunMenu calls.
 void ShutdownMenu();
+
+#ifdef ENABLE_MM3D_PRESENTATION
+enum class DekuiScreenChoice {
+    Retry,   // A: look for the game again
+    Library, // X: open the game library instead
+    Exit,    // B: close the app
+};
+
+// DekUI's start screen, shown when Majora's Mask 3D can't be started. Blocks until the
+// player picks; the window is released again on return. `note` is a small line under the
+// message (empty for none).
+DekuiScreenChoice RunDekuiScreen(PadState& pad, const Dekui::StartScreen& screen,
+                                 const std::string& note);
+#endif
 
 } // namespace SwitchFrontend

@@ -74,6 +74,28 @@ int main([[maybe_unused]] int argc, char** argv) {
     Check(!Dekui::EnsureGameFiles((fixture / "assets/supported-rom.json").string(), other, {}, error),
           "non-game file refused: " + error);
 
+    // The header-only check the start-up search uses on every candidate file.
+    const std::uint64_t bytes = Dekui::ExpectedPartitionBytes(where);
+    Check(bytes != 0, "supported partition size read");
+    Check(Dekui::QuickCheckGame(rom, bytes) == Dekui::GameCheck::Usable, "quick check: usable dump");
+    Check(Dekui::QuickCheckGame(bad.string(), bytes) == Dekui::GameCheck::Encrypted,
+          "quick check: encrypted dump");
+    Check(Dekui::QuickCheckGame(bad.string(), bytes + 512) == Dekui::GameCheck::WrongRevision,
+          "quick check: other revision");
+    const fs::path short_copy = work / "short.cci";
+    fs::copy_file(rom, short_copy);
+    fs::resize_file(short_copy, 0x4000 + 0x200);
+    Check(Dekui::QuickCheckGame(short_copy.string(), bytes) == Dekui::GameCheck::Damaged,
+          "quick check: cut-short dump");
+    const fs::path other_title = work / "other.cci";
+    fs::copy_file(rom, other_title);
+    { std::fstream f(other_title, std::ios::in | std::ios::out | std::ios::binary); f.seekp(0x108); f.put('\x01'); }
+    Check(Dekui::QuickCheckGame(other_title.string(), bytes) == Dekui::GameCheck::OtherGame,
+          "quick check: another game");
+    Check(Dekui::QuickCheckGame((fixture / "assets/supported-rom.json").string(), bytes) ==
+              Dekui::GameCheck::OtherGame,
+          "quick check: not a game");
+
     // Defaults install once and never overwrite.
     const fs::path defaults = work / "defaults", target = work / "config/mm3d-local";
     fs::create_directories(defaults);

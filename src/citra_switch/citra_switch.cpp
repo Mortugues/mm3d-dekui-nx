@@ -4,6 +4,7 @@
 
 #include <array>
 #include <chrono>
+#include <optional>
 #include <cstdio>
 #include <string>
 #include <utility>
@@ -208,12 +209,14 @@ u64 PollInput(PadState& pad, SwitchFrontend::InputState& state, int& touch_count
     return held;
 }
 
-void RunGame(PadState& pad, const std::string& rom) {
+// True when the game booted and ran until it was left; false when it couldn't start.
+bool RunGame(PadState& pad, const std::string& rom) {
     if (!SwitchFrontend::CreateWindow(nwindowGetDefault())) {
         std::printf("EmuWindow no worky.\n");
         SwitchFrontend::SetMenuNotice("Couldn't create the render window");
-        return;
+        return false;
     }
+    bool played = false;
 
     // Each game always starts with the touch pointer off and the quick menu closed.
     SwitchFrontend::ResetPointer();
@@ -391,6 +394,7 @@ void RunGame(PadState& pad, const std::string& rom) {
         }
         SwitchFrontend::EndRealAmiibo();
         SwitchFrontend::StopRom();
+        played = !SwitchFrontend::ArticDisconnected() && !SwitchFrontend::LoadFailed();
         if (SwitchFrontend::ArticDisconnected()) {
             SwitchFrontend::SetMenuNotice(
                 "Artic connection failed. Please check the address and tool/server version");
@@ -416,6 +420,7 @@ void RunGame(PadState& pad, const std::string& rom) {
     // Make sure a lingering overlay never survives into the next game or the library menu.
     SwitchFrontend::CloseQuickMenu();
     SwitchFrontend::DestroyWindow();
+    return played;
 }
 
 } // namespace
@@ -456,12 +461,48 @@ int main(int argc, char* argv[]) {
 
     std::string pending_rom = (argc > 1 && argv[1] != nullptr) ? argv[1] : std::string{};
 
+#ifdef ENABLE_MM3D_PRESENTATION
+    // Like desktop DekUI, start straight into Majora's Mask 3D. Holding L while the app
+    // starts opens the game library instead.
+    padUpdate(&pad);
+    bool dekui_home = pending_rom.empty() && (padGetButtons(&pad) & HidNpadButton_L) == 0;
+    std::optional<SwitchFrontend::Dekui::StartScreen> dekui_problem;
+    std::string dekui_note;
+#endif
+
     while (appletMainLoop()) {
         std::string rom;
+        bool home_launch = false;
         if (!pending_rom.empty()) {
             rom = std::move(pending_rom);
             pending_rom.clear();
-        } else {
+        }
+#ifdef ENABLE_MM3D_PRESENTATION
+        else if (dekui_home) {
+            SwitchFrontend::Dekui::GameSearch search;
+            if (dekui_problem) {
+                search.screen = std::move(*dekui_problem);
+                dekui_problem.reset();
+            } else {
+                search = SwitchFrontend::Dekui::FindGame();
+            }
+            if (search.game.empty()) {
+                const auto choice = SwitchFrontend::RunDekuiScreen(pad, search.screen, dekui_note);
+                if (choice == SwitchFrontend::DekuiScreenChoice::Exit) {
+                    break;
+                }
+                if (choice == SwitchFrontend::DekuiScreenChoice::Library) {
+                    dekui_home = false;
+                }
+                dekui_note = "Checked the SD card again.";
+                continue;
+            }
+            dekui_note.clear();
+            rom = std::move(search.game);
+            home_launch = true;
+        }
+#endif
+        else {
             const SwitchFrontend::MenuResult choice = SwitchFrontend::RunMenu(pad);
             if (choice.action == SwitchFrontend::MenuAction::Exit) {
                 break;
@@ -471,12 +512,27 @@ int main(int argc, char* argv[]) {
 
         if (!rom.empty()) {
 #ifdef ENABLE_MM3D_PRESENTATION
+            SwitchFrontend::Dekui::SetHomeSession(home_launch);
             // First launch of Majora's Mask 3D builds DekUI's files from the game.
             if (!SwitchFrontend::Dekui::PrepareBeforeLaunch(rom)) {
+                if (home_launch) {
+                    dekui_problem = SwitchFrontend::Dekui::LaunchFailedScreen(rom);
+                }
                 continue;
             }
 #endif
-            RunGame(pad, rom);
+            const bool played = RunGame(pad, rom);
+#ifdef ENABLE_MM3D_PRESENTATION
+            SwitchFrontend::Dekui::SetHomeSession(false);
+            if (home_launch) {
+                if (played) {
+                    break; // Leaving the game closes DekUI, as quitting desktop DekUI does.
+                }
+                dekui_problem = SwitchFrontend::Dekui::LaunchFailedScreen(rom);
+            }
+#else
+            (void)played;
+#endif
         }
     }
 

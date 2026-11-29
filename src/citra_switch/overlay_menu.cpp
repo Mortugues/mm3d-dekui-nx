@@ -492,6 +492,12 @@ std::string Label(const Row& row) {
     case Item::Resume:
         return "Resume Game";
     case Item::ExitGame:
+#ifdef ENABLE_MM3D_PRESENTATION
+        // A game DekUI started itself closes the app when left, as on desktop.
+        if (Dekui::IsHomeSession()) {
+            return "Quit DekUI";
+        }
+#endif
         return "Exit to Library";
     case Item::DekuiSettings:
         return "DekUI Settings";
