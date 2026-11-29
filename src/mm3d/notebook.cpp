@@ -41,6 +41,10 @@ QString OriginalLayout(const char* name) {
     return QString::fromStdString(AndroidUtils::TranslateFilePath(
         FileUtil::GetUserPath(FileUtil::UserPath::ConfigDir) + "mm3d-original/romfs/layout/")) +
         QString::fromLatin1(name);
+#elif defined(__SWITCH__)
+    // Written by the Switch frontend's first-launch setup, like Android's.
+    return QString::fromStdString(FileUtil::GetUserPath(FileUtil::UserPath::ConfigDir) +
+        "mm3d-original/romfs/layout/") + QString::fromLatin1(name);
 #else
     return QDir::homePath()+"/Documents/cci-test/romfs/layout/"+QString::fromLatin1(name);
 #endif

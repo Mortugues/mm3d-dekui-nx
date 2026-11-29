@@ -1,7 +1,12 @@
 // Copyright 2026 MM3D presentation contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
+// Console player builds: no editor, no desktop-only settings.
+#if (defined(__ANDROID__) || defined(__SWITCH__)) && !defined(MM3D_PLAYER_ONLY)
+#define MM3D_PLAYER_ONLY 1
+#endif
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 
 namespace MM3D {
@@ -10,6 +15,18 @@ bool Pointer(float x, float y, int button = -1, bool down = false);
 bool Scroll(float x, float y, float horizontal, float vertical);
 bool TextInput(const char* text);
 void KeyInput(int key, bool down);
+// Console controller input for the settings menu, with Nintendo button meanings:
+// Confirm (A) activates, Back (B) backs out of the current popup, drop-down or edit
+// and closes the menu from its top level. Directions navigate; Scroll* scroll the
+// focused window; TabPrevious/TabNext (L/R) switch tabs; Close (+) closes the menu.
+enum class PadButton {
+    Confirm, Back, Up, Down, Left, Right,
+    ScrollUp, ScrollDown, ScrollLeft, ScrollRight, TabPrevious, TabNext, Close,
+};
+void PadInput(PadButton button, bool down);
+// Optional TrueType font for the menu (the Switch system font). The data must stay
+// mapped while the overlay exists. Call before the renderer starts.
+void SetMenuFont(const void* ttf, std::size_t size);
 inline std::atomic<bool> text_input_active{false};
 // Observation only: GSP submissions are not a verified simulation tick counter.
 inline std::atomic<std::uint64_t> guest_frames{0};
@@ -34,11 +51,11 @@ inline bool ToggleOverlay() {
     return true;
 }
 // Developer builds can preview the exact player UI; shipping has no editor route.
-#if !defined(ENABLE_MM3D_GAME_FOLDER) && !defined(__ANDROID__)
+#if !defined(ENABLE_MM3D_GAME_FOLDER) && !defined(MM3D_PLAYER_ONLY)
 inline std::atomic<bool> player_overlay{false};
 #endif
 inline bool PlayerOverlay() {
-#if defined(ENABLE_MM3D_GAME_FOLDER) || defined(__ANDROID__)
+#if defined(ENABLE_MM3D_GAME_FOLDER) || defined(MM3D_PLAYER_ONLY)
     return true;
 #else
     return player_overlay.load();
@@ -46,7 +63,7 @@ inline bool PlayerOverlay() {
 }
 inline bool ToggleOverlayView(bool player) {
     if(!presentation_available.load())return false;
-#if !defined(ENABLE_MM3D_GAME_FOLDER) && !defined(__ANDROID__)
+#if !defined(ENABLE_MM3D_GAME_FOLDER) && !defined(MM3D_PLAYER_ONLY)
     const bool same=player_overlay.exchange(player)==player;
     if(overlay_visible.load()&&!same)return true;
 #endif
