@@ -150,6 +150,37 @@ inline std::string Absolute(const std::string& p) {
     if (IsAbsolute(p)) return CleanPath(p);
     return CleanPath(CurrentDir() + "/" + p);
 }
+// create_directories() can try to mkdir a Horizon device root such as "sdmc:", so
+// walk the components ourselves and skip the device prefix.
+inline bool MakeDirs(const std::string& path) {
+    std::error_code ec;
+    if (path.empty() || std::filesystem::is_directory(path, ec)) return !path.empty();
+    std::string built;
+    std::size_t start = 0;
+    if (const auto c = path.find(":/"); c != std::string::npos && path.find('/') == c + 1) {
+        built = path.substr(0, c + 2);
+        start = c + 2;
+    } else if (path.front() == '/') {
+        built = "/";
+        start = 1;
+    }
+    while (start < path.size()) {
+        const auto end = path.find('/', start);
+        const auto part = path.substr(start, end == std::string::npos ? std::string::npos : end - start);
+        if (!part.empty()) {
+            if (!built.empty() && built.back() != '/') built += '/';
+            built += part;
+            if (!std::filesystem::is_directory(built, ec)) {
+                ec.clear();
+                std::filesystem::create_directory(built, ec);
+                if (ec && !std::filesystem::is_directory(built, ec)) return false;
+            }
+        }
+        if (end == std::string::npos) break;
+        start = end + 1;
+    }
+    return std::filesystem::is_directory(path, ec);
+}
 inline bool GlobMatch(std::string_view pattern, std::string_view name, bool icase) {
     const auto eq = [&](char a, char b) {
         return icase ? std::tolower(static_cast<unsigned char>(a)) ==
@@ -1806,11 +1837,7 @@ public:
         return std::filesystem::create_directory(filePath(name).toStdString(), ec) && !ec;
     }
     bool mkpath(const QString& path) const {
-        std::error_code ec;
-        const auto target = filePath(path).toStdString();
-        if (std::filesystem::is_directory(target, ec)) return true;
-        std::filesystem::create_directories(target, ec);
-        return std::filesystem::is_directory(target, ec);
+        return QtCompat::detail::MakeDirs(filePath(path).toStdString());
     }
     bool rmdir(const QString& name) const {
         std::error_code ec;
@@ -1992,8 +2019,13 @@ public:
                 // Do not descend into hidden directories unless hidden entries were requested.
                 if (it->is_directory(e2) && !(f & QDir::Hidden) && !name.empty() && name[0] == '.')
                     it.disable_recursion_pending();
-                if (QDir::Accept(*it, name_filters, f))
-                    entries_.push_back(prefix + std::filesystem::relative(it->path(), root, e2).generic_string());
+                if (QDir::Accept(*it, name_filters, f)) {
+                    // Plain prefix stripping: fs::relative canonicalizes, which device paths lack.
+                    std::string full = it->path().generic_string();
+                    std::string rel = full.rfind(root, 0) == 0 ? full.substr(root.size()) : full;
+                    while (!rel.empty() && rel.front() == '/') rel.erase(0, 1);
+                    entries_.push_back(prefix + rel);
+                }
             }
         } else {
             std::filesystem::directory_iterator it(root, ec), end;
