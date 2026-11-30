@@ -62,6 +62,9 @@ struct Settings {
     bool world_ends_on_death = false;
     bool advance_six_hours_on_death = false;
     bool fast_time = false;
+    bool time_only_while_moving = false; // QOL: the clock stops while Link stands still
+    bool stop_time_in_dungeons = false;  // QOL: the clock stops in dungeons and mini-dungeons
+    bool sprint_after_roll = false;      // QOL (experimental): hold A after a roll to sprint
     bool double_prices = false;
     int price_multiplier = 2;
     int hle_audio_accuracy = 1; // 1: Balanced, 2: Accurate HLE. All pre-migration preferences become 1.

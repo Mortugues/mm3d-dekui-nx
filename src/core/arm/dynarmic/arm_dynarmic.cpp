@@ -11,6 +11,8 @@
 #include "mm3d/camera_instruction_probe.h"
 #include "mm3d/form_camera.h"
 #include "mm3d/fast_time.h"
+#include "mm3d/clock_stops.h"
+#include "mm3d/sprint.h"
 #include "mm3d/camera_live.h"
 #include "mm3d/camera_midpoint.h"
 #include "mm3d/link_pose_capture.h"
@@ -738,6 +740,9 @@ public:
             if(swi==MM3D::StickControls::PadSVC) {
                 stick_controls_hook.Pad(guest,r);
                 MM3D::SimpleCheats::MoonJump(guest);
+                // Once per game update, ahead of the clock tick and Link's own update.
+                MM3D::ClockStops::Update(guest);
+                MM3D::Sprint::Update(guest,MM3D::SimpleCheats::moon_jump.load());
             }
             else stick_controls_hook.Map(guest,r);
             return;

@@ -134,6 +134,52 @@ int main(int argc, char** argv) try {
     // Frozen time remains frozen even while inverted.
     m = MakeMemory(0, 0); m.words[Common + 0x10] = 0xffffffffu;
     Require(Tick(m, true, 0, true) == 0, "frozen time advanced");
+    // Optional QOL clock stops hold the game's frozen rate, then resume at the native one.
+    for (const bool fast : {false, true}) {
+        for (const bool slow : {false, true}) {
+            hold = {}; stopped = false;
+            m = MakeMemory();
+            StoreHalf(m, Common + 0x20, 1000); StoreHalf(m, Common + 0x36a2, 1000);
+            m.words[Common + 0x10] = slow ? 0xffffffffu : 0;
+            // Frames that are multiples of 3 carry Restoration's slow-time correction.
+            const U32 moving = Tick(m, fast, 1, slow);
+            Require(moving > 1000, "time runs before a stop");
+            stopped = true;
+            for (unsigned frame = 2; frame < 9; ++frame)
+                Require(Tick(m, fast, frame, slow) == moving, "stopped clock advanced");
+            Require(Half(m, Static + 0x32) == 0u, "a stop is not the game's frozen rate");
+            stopped = false;
+            Require(Tick(m, fast, 10, slow) > moving, "clock did not resume after a stop");
+            Require(Half(m, Static + 0x32) == (fast ? 3u : 2u), "rate not restored after a stop");
+        }
+    }
+    // A natively frozen scene stays frozen through and after a stop.
+    hold = {}; stopped = true;
+    m = MakeMemory(0, 0);
+    Tick(m, false, 0, false);
+    stopped = false;
+    Tick(m, false, 1, false);
+    Require(Half(m, Static + 0x32) == 0u, "native frozen rate disturbed by a stop");
+    // A scene load during a stop brings its own rate, even a frozen one.
+    hold = {}; stopped = true;
+    m = MakeMemory();
+    Tick(m, false, 0, false);
+    {
+        Registers r{}; r[0] = Static; r[6] = 0;
+        Update(m, r, FirstSVC + 1, false);
+    }
+    stopped = false;
+    Tick(m, false, 1, false);
+    Require(Half(m, Static + 0x32) == 0u, "scene's frozen rate replaced after a stop");
+    // A rate the game stores during a stop (scripted speeds) is kept.
+    hold = {}; stopped = true;
+    m = MakeMemory();
+    Tick(m, false, 0, false);
+    StoreHalf(m, Static + 0x32, 267);
+    stopped = false;
+    Tick(m, false, 1, false);
+    Require(Half(m, Static + 0x32) == 267u, "game's own rate replaced after a stop");
+    hold = {}; stopped = false;
     if (argc > 1) CheckBinary(argv[1]);
     std::cout << "PASS fast time: rates, schedules, wraparound, toggles, scene setup, frozen/scripted time and hook guards\n";
 } catch (const std::exception& e) {

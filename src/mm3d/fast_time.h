@@ -9,6 +9,17 @@
 namespace MM3D::FastTime {
 using U32 = std::uint32_t;
 inline std::atomic_bool enabled{false};
+// Set once per game update by ClockStops (clock_stops.h): the optional QOL clock stops.
+inline std::atomic_bool stopped{false};
+// While stopped, the shared rate holds 0, the game's own frozen value: the native update
+// then adds neither the rate nor the Inverted Song offset, schedules don't advance, and
+// Restoration's slow-time correction isn't reached. `native` is the rate it replaced, so
+// the clock resumes at exactly that speed. CPU thread only.
+struct Hold {
+    bool active{};
+    U32 native{};
+};
+inline Hold hold;
 constexpr U32 FirstSVC = 0xfffb40;
 constexpr U32 StaticPointer = 0x66889c;
 constexpr U32 Common = 0x7751d8;
@@ -70,9 +81,17 @@ template<class M, class R> void Update(M& m, R& r, U32 svc, bool fast) {
     if (svc == FirstSVC) {
         const auto speed = Half(m, r[0] + 0x32);
         if (speed) {
-            auto rate = *speed;
+            // A 0 still there from the last stop is ours: resume from the rate it replaced.
+            // Any other value was stored by the game meanwhile and is kept.
+            const U32 current = hold.active && *speed == 0 ? hold.native : *speed;
+            hold.active = false;
+            auto rate = current;
             if (const auto scene = Half(m, r[4] + SceneSpeedOffset))
                 rate = LiveRate(rate, *scene, fast);
+            if (rate != 0 && stopped.load()) {
+                hold = {true, current};
+                rate = 0;
+            }
             // Change the shared rate, not just this load: schedule/NPC consumers and
             // the second native clock update must see exactly the same increment.
             if (rate != *speed) StoreHalf(m, r[0] + 0x32, rate);
@@ -80,6 +99,7 @@ template<class M, class R> void Update(M& m, R& r, U32 svc, bool fast) {
         }
         r[15] = UpdatePC + 4;
     } else if (svc == FirstSVC + 1) {
+        hold.active = false; // a scene load stores a fresh native rate
         const auto rate = r[6] & 0xffffu;
         StoreHalf(m, r[0] + 0x32, fast && rate == 2 ? 3 : rate);
         r[15] = ScenePC + 4;

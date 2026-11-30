@@ -42,6 +42,8 @@
 #include "mm3d/prop_draw_distance.h"
 #include "mm3d/death_penalties.h"
 #include "mm3d/fast_time.h"
+#include "mm3d/clock_stops.h"
+#include "mm3d/sprint.h"
 #include "mm3d/prices.h"
 #include "mm3d/single_screen_text.h"
 #include "mm3d/stick_controls.h"
@@ -148,6 +150,9 @@ void ApplyPresentationSettings(const Settings& settings) {
     DeathPenalties::world_ends.store(settings.world_ends_on_death);
     DeathPenalties::advance_six_hours.store(settings.advance_six_hours_on_death);
     FastTime::enabled.store(settings.fast_time);
+    ClockStops::only_while_moving.store(settings.time_only_while_moving);
+    ClockStops::in_dungeons.store(settings.stop_time_in_dungeons);
+    Sprint::enabled.store(settings.sprint_after_roll);
     InventoryMenu::Apply(settings.inventory_menu);
     NativeNotebook::Apply(settings.notebook_live);
     NativeFileSelect::Apply(settings.file_select);
@@ -1067,6 +1072,23 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
                 state.status=state.settings.Save(state.directory+"presentation.json")?"QOL setting saved":"QOL save FAILED";
             }
             hover_help("Disables regular Tatl reminders on the D-pad. Alarms you set in the notebook still appear.");
+            ImGui::SeparatorText("Time");
+            if(ImGui::Checkbox("Time only moves while Link moves",&state.settings.time_only_while_moving)) {
+                ClockStops::only_while_moving.store(state.settings.time_only_while_moving);
+                state.status=state.settings.Save(state.directory+"presentation.json")?"QOL setting saved":"QOL save FAILED";
+            }
+            hover_help("The clock and townspeople's schedules wait whenever Link stands still, including while aiming, on Epona or in first person. To pass time, walk around or play the Song of Double Time.");
+            if(ImGui::Checkbox("Stop time in dungeons",&state.settings.stop_time_in_dungeons)) {
+                ClockStops::in_dungeons.store(state.settings.stop_time_in_dungeons);
+                state.status=state.settings.Save(state.directory+"presentation.json")?"QOL setting saved":"QOL save FAILED";
+            }
+            hover_help("The clock stands still in the four temples and their boss rooms, Pirates' Fortress, Beneath the Well, the Ancient Castle of Ikana and Igos du Ikana's lair, the Secret Shrine, both Spider Houses, Beneath the Graveyard, and the Moon's trials.");
+            ImGui::SeparatorText("Movement");
+            if(ImGui::Checkbox("Sprint after a roll (experimental)",&state.settings.sprint_after_roll)) {
+                Sprint::enabled.store(state.settings.sprint_after_roll);
+                state.status=state.settings.Save(state.directory+"presentation.json")?"QOL setting saved":"QOL save FAILED";
+            }
+            hover_help("Keep holding A after rolling to keep running faster, as in the Ocarina of Time remake. Human and Fierce Deity Link, on the ground, while steering. Let go of A to slow down. Experimental: turn it off if movement feels wrong.");
         };
         const auto difficulty_controls=[&]() {
             int multiplier=state.settings.damage_multiplier;
