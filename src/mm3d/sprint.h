@@ -37,8 +37,7 @@ constexpr U32 FormOffset = 0x1fc;      // Player::active_form, top byte
 constexpr U32 GroundOffset = 0x94;    // Actor::flags_94, bit 0: grounded
 constexpr U32 FlagsOffset = 0x11db0;  // Player::flags1
 constexpr U32 SpeedOffset = 0x11e30;  // Player::lin_vel
-// A roll plays out in about half a second; A still held after that means "sprint".
-constexpr unsigned RollUpdates = 15;
+constexpr U32 HandlerOffset = 0xe14;  // Player::state_handler_fn (DekUI's owl code reads it too)
 constexpr float MinimumSpeed = 4.f; // actually running, not shuffling
 // A 12-unit run doubled; well past this, thin walls stop being reliably solid.
 constexpr float MaximumSpeed = 24.f;
@@ -48,9 +47,23 @@ constexpr float MaximumSpeed = 24.f;
 // ladders, shielding, riding, Zora fins, taking damage, in water, frozen world or Link.
 constexpr U32 BlockedStates = 0x3ffff8c5;
 
+// The sprint starts only from a real roll: A pressed while Link is already running, his
+// state handler (Player::state_handler_fn) switching straight away to another one (the
+// roll), and after a roll-length stretch handing over to a running state again with A
+// still held. Holding A first and then running, or an A action that doesn't change his
+// state, never starts it; a bonk (speed reversed), damage or a fall cancels it. Releasing
+// A ends it.
+enum class Phase : unsigned char { Idle, AwaitRoll, Rolling, Sprinting };
+constexpr unsigned RollStartUpdates = 4;     // the roll begins within this many updates of A
+constexpr unsigned RollMinimumUpdates = 3;   // shorter than a roll: some other action
+constexpr unsigned RollMaximumUpdates = 40;  // longer than a roll: talking, a cutscene...
+
 struct State {
-    unsigned held{};  // game updates A has been held
-    float base{};     // running speed when the sprint began
+    Phase phase{};
+    bool previous_a{};
+    U32 run_handler{}, roll_handler{};
+    unsigned updates{};
+    float base{}; // his speed coming out of the roll
 };
 inline State state; // CPU thread only
 
@@ -65,45 +78,77 @@ template <class M> void Update(M& m, bool moon_jump) {
     }
     const auto buttons = m.Read(Buttons);
     // L + A is Moon jump when that cheat is on.
-    if (!buttons || !(*buttons & ButtonA) || (moon_jump && (*buttons & ButtonL))) {
+    const bool a = buttons && (*buttons & ButtonA) && !(moon_jump && (*buttons & ButtonL));
+    const bool pressed = a && !state.previous_a;
+    if (!a) {
         state = {};
         return;
     }
-    if (!(*buttons & CirclePad)) { // still holding A, but no longer steering
-        state.base = 0;
-        if (state.held < RollUpdates) ++state.held;
-        return;
-    }
-    if (state.held < RollUpdates) {
-        ++state.held;
-        return;
-    }
+    state.previous_a = true;
+
     const auto game = ClockStops::PlayState(m);
     const auto pause = game ? ClockStops::Half(m, *game + PauseOffset) : std::nullopt;
     const auto player = game ? ClockStops::Link(m, *game) : std::nullopt;
-    if (!pause || (*pause & 3) || !player) {
-        state.base = 0;
+    if (!pause || !player) {
+        state.phase = Phase::Idle;
         return;
     }
+    if (*pause & 3) return; // paused: Link isn't updating, so neither is the sprint
+
     const auto form = m.Read(*player + FormOffset);
     const auto flags = m.Read(*player + FlagsOffset);
     const auto ground = ClockStops::Half(m, *player + GroundOffset);
     const auto speed_word = m.Read(*player + SpeedOffset);
-    if (!form || !SprintForm(*form >> 24) || !flags || (*flags & BlockedStates) || !ground ||
-        !(*ground & 1) || !speed_word) {
-        state.base = 0;
+    const auto handler = m.Read(*player + HandlerOffset);
+    if (!form || !flags || !ground || !speed_word || !handler || !*handler) {
+        state.phase = Phase::Idle;
         return;
     }
     const float speed = std::bit_cast<float>(*speed_word);
-    if (!std::isfinite(speed) || speed < MinimumSpeed) {
-        state.base = 0;
+    // On foot as human or Fierce Deity, nothing else going on, steering, actually running.
+    const bool running = SprintForm(*form >> 24) && !(*flags & BlockedStates) && (*ground & 1) &&
+                         (*buttons & CirclePad) && std::isfinite(speed) && speed >= MinimumSpeed;
+
+    switch (state.phase) {
+    case Phase::Idle:
+        if (pressed && running) {
+            state.phase = Phase::AwaitRoll;
+            state.run_handler = *handler;
+            state.updates = 0;
+        }
         return;
+    case Phase::AwaitRoll:
+        if (*handler != state.run_handler) {
+            state.phase = Phase::Rolling;
+            state.roll_handler = *handler;
+            state.updates = 1;
+        } else if (++state.updates > RollStartUpdates) {
+            state.phase = Phase::Idle; // A did something else (or nothing)
+        }
+        return;
+    case Phase::Rolling:
+        if (*handler == state.roll_handler) {
+            if (++state.updates > RollMaximumUpdates) state.phase = Phase::Idle;
+            return;
+        }
+        if (state.updates < RollMinimumUpdates || !running) {
+            state.phase = Phase::Idle; // bonked, interrupted, or not a roll
+            return;
+        }
+        state.phase = Phase::Sprinting;
+        state.base = speed;
+        break;
+    case Phase::Sprinting:
+        break;
     }
-    // Fixed from the start of the sprint, so the boost can't compound frame after frame.
-    if (state.base == 0) state.base = speed;
+
+    // Sprinting: boost only while running. Jumping off a ledge, stopping or a blocked state
+    // pauses it; it carries on from the same speed while A stays held.
+    if (!running) return;
     const float factor = ClampBoost(boost.load());
     if (factor <= MinimumBoost) return; // x1: no sprint
-    const float sprint = std::fmin(state.base * factor, MaximumSpeed);
+    // Fixed from the roll, so the boost can't compound frame after frame.
+    const float sprint = std::fmin(std::fmax(state.base, MinimumSpeed) * factor, MaximumSpeed);
     if (speed < sprint) m.Write(*player + SpeedOffset, std::bit_cast<U32>(sprint));
 }
 

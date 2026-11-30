@@ -40,6 +40,7 @@ struct World {
         m.words[Player + 0x1fc] = 4u << 24;   // human
         m.words[Player + 0x11db0] = 0;        // no blocking states
         m.words[Player + 0x94] = 1;           // on the ground
+        m.words[Player + MM3D::Sprint::HandlerOffset] = 0x220000; // running
         Place(0, 0);
         Speed(6.f);
         m.words[MM3D::Sprint::Buttons] = 0;
@@ -126,108 +127,216 @@ void Run(World& w, unsigned updates, bool moon_jump = false) {
     for (unsigned i = 0; i < updates; ++i) MM3D::Sprint::Update(w.m, moon_jump);
 }
 
+constexpr U32 RunHandler = 0x220000, RollHandler = 0x221000, OtherHandler = 0x222000;
+constexpr U32 Steer = 0x40000000;                       // circle pad up
+constexpr U32 Steering = MM3D::Sprint::ButtonA | Steer; // A held while steering
+
+void Handler(World& w, U32 handler) {
+    w.m.words[Player + MM3D::Sprint::HandlerOffset] = handler;
+}
+
+// Run, press A (the game starts a roll on its next update), roll for `roll` updates, then
+// hand back to running with A still held.
+void Roll(World& w, unsigned roll = 12, U32 after = RunHandler, bool moon_jump = false) {
+    Handler(w, RunHandler);
+    w.Buttons(Steer);
+    Run(w, 2, moon_jump);
+    w.Buttons(Steering | (moon_jump ? MM3D::Sprint::ButtonL : 0));
+    Run(w, 1, moon_jump); // the press, seen while running
+    Handler(w, RollHandler);
+    Run(w, roll, moon_jump);
+    Handler(w, after);
+    Run(w, 1, moon_jump);
+}
+
 void SprintTests() {
     using namespace MM3D::Sprint;
-    constexpr U32 Steering = ButtonA | 0x40000000; // A + circle pad up
     Require(boost.load() == DefaultBoost && DefaultBoost == 1.25f, "sprint speed default");
     Require(ClampBoost(5.f) == 2.f && ClampBoost(0.5f) == 1.f && ClampBoost(1.6f) == 1.6f &&
                 ClampBoost(std::numeric_limits<float>::quiet_NaN()) == DefaultBoost,
             "sprint speed clamp");
     boost = 1.5f; // the cases below were written at x1.5
     World w;
+    Handler(w, RunHandler);
+
+    // Off: a roll changes nothing.
     state = {};
     enabled = false;
-    w.Buttons(Steering);
-    Run(w, 30);
+    Roll(w);
     Require(w.Speed() == 6.f, "sprint while off");
 
     enabled = true;
     state = {};
-    Run(w, RollUpdates);
-    Require(w.Speed() == 6.f, "sprint before the roll played out");
-    Run(w, 1);
-    Require(w.Speed() == 9.f, "no sprint after holding A through the roll");
+    Roll(w);
+    Require(w.Speed() == 9.f, "no sprint after a roll with A held");
     // The game slows him toward its own target; the sprint holds the speed it began with.
     w.Speed(8.f);
     Run(w, 1);
     Require(w.Speed() == 9.f, "sprint speed not held");
     w.Speed(10.f);
     Run(w, 1);
-    Require(w.Speed() == 10.f, "faster native speed (a slope, a roll) cut back");
-
-    // Letting go of the stick hands the speed back at once.
+    Require(w.Speed() == 10.f, "faster native speed (a slope) cut back");
+    // Stopping and starting again while A stays held carries on from the roll's speed.
+    w.Speed(0.f);
+    w.Buttons(ButtonA);
+    Run(w, 3);
+    Require(w.Speed() == 0.f, "sprint without steering");
+    w.Speed(5.f);
+    w.Buttons(Steering);
+    Run(w, 1);
+    Require(w.Speed() == 9.f, "sprint didn't carry on after steering again");
+    // A jump off a ledge pauses it; landing with A held carries on.
+    w.m.words[Player + 0x11db0] = 0x40000; // in the air
     w.Speed(7.f);
+    Run(w, 2);
+    Require(w.Speed() == 7.f, "sprinted in the air");
+    w.m.words[Player + 0x11db0] = 0;
+    Run(w, 1);
+    Require(w.Speed() == 9.f, "sprint lost after landing");
+    // Releasing A ends it.
+    w.Buttons(Steer);
+    w.Speed(6.f);
+    Run(w, 1);
+    w.Buttons(Steering);
+    Run(w, 20);
+    Require(w.Speed() == 6.f, "sprint resumed without a new roll");
+
+    // Holding A first and then running never sprints.
+    state = {};
+    w.Speed(0.f);
+    w.Buttons(ButtonA);
+    Run(w, 5);
+    w.Speed(6.f);
+    w.Buttons(Steering);
+    Run(w, 30);
+    Require(w.Speed() == 6.f, "holding A before running sprinted");
+    // A press that doesn't change his state (nothing happened) never sprints.
+    state = {};
+    w.Buttons(Steer);
+    Run(w, 1);
+    w.Buttons(Steering);
+    Run(w, 30);
+    Require(w.Speed() == 6.f, "A without a roll sprinted");
+    // A press while standing still doesn't arm it, even if he runs off afterwards.
+    state = {};
+    w.Speed(0.f);
     w.Buttons(ButtonA);
     Run(w, 1);
-    Require(w.Speed() == 7.f, "sprint without steering");
-    w.Buttons(Steering);
-    Run(w, 1);
-    Require(w.Speed() == 10.5f, "sprint didn't restart from the new speed after steering again");
-
-    // Releasing A ends it; a new hold has to last through a roll again.
+    Handler(w, OtherHandler);
+    Run(w, 10);
+    Handler(w, RunHandler);
     w.Speed(6.f);
-    w.Buttons(0x40000000);
-    Run(w, 1);
     w.Buttons(Steering);
-    Run(w, RollUpdates);
-    Require(w.Speed() == 6.f, "sprint resumed without a new roll");
+    Run(w, 20);
+    Require(w.Speed() == 6.f, "A pressed standing still sprinted");
+    // Too short or too long to be a roll.
+    state = {};
+    Roll(w, 1);
+    Run(w, 5);
+    Require(w.Speed() == 6.f, "a blip sprinted");
+    state = {};
+    Roll(w, 60);
+    Run(w, 5);
+    Require(w.Speed() == 6.f, "a long action (talking) sprinted");
+    // A bonk reverses his speed: no sprint.
+    state = {};
+    Handler(w, RunHandler);
+    w.Buttons(Steer);
+    Run(w, 2);
+    w.Buttons(Steering);
     Run(w, 1);
-    Require(w.Speed() == 9.f, "sprint didn't start after the second roll");
+    Handler(w, RollHandler);
+    Run(w, 6);
+    w.Speed(-6.f);
+    Handler(w, OtherHandler);
+    Run(w, 1);
+    w.Speed(6.f);
+    Handler(w, RunHandler);
+    Run(w, 20);
+    Require(w.Speed() == 6.f, "a bonk sprinted");
+    // Returning to a different running state (sword drawn or sheathed) still counts.
+    state = {};
+    w.Speed(6.f);
+    Roll(w, 12, OtherHandler);
+    Require(w.Speed() == 9.f, "roll into another running state didn't sprint");
 
-    const auto blocked = [&](auto change, auto undo, const char* message) {
+    // Only human and Fierce Deity Link; Goron, Zora and Deku moves are their own.
+    for (U32 form : {1u, 2u, 3u}) {
         state = {};
         w.Speed(6.f);
-        change();
-        Run(w, RollUpdates + 3);
-        Require(w.Speed() == 6.f, message);
-        undo();
-    };
-    blocked([&] { w.m.words[Player + 0x1fc] = 1u << 24; },
-            [&] { w.m.words[Player + 0x1fc] = 4u << 24; }, "Goron sprinted");
-    blocked([&] { w.m.words[Player + 0x1fc] = 2u << 24; },
-            [&] { w.m.words[Player + 0x1fc] = 4u << 24; }, "Zora sprinted");
-    blocked([&] { w.m.words[Player + 0x1fc] = 3u << 24; },
-            [&] { w.m.words[Player + 0x1fc] = 4u << 24; }, "Deku sprinted");
-    blocked([&] { w.m.words[Player + 0x94] = 0; }, [&] { w.m.words[Player + 0x94] = 1; },
-            "sprinted in the air");
-    for (U32 flag : {0x1u, 0x4u, 0x40u, 0x80u, 0x800u, 0x1000u, 0x2000u, 0x4000u, 0x8000u, 0x20000u,
-                     0x40000u, 0x80000u, 0x100000u, 0x200000u, 0x400000u, 0x800000u, 0x4000000u, 0x8000000u,
-                     0x10000000u, 0x20000000u}) {
-        blocked([&] { w.m.words[Player + 0x11db0] = flag; },
-                [&] { w.m.words[Player + 0x11db0] = 0; }, "sprinted in a blocked state");
+        w.m.words[Player + 0x1fc] = form << 24;
+        Roll(w);
+        Run(w, 5);
+        Require(w.Speed() == 6.f, "a transformation sprinted");
     }
-    blocked([&] { w.m.words[Game + 0xaac] = 1; }, [&] { w.m.words[Game + 0xaac] = 0; },
-            "sprinted while paused");
+    w.m.words[Player + 0x1fc] = 0u << 24; // Fierce Deity
+    state = {};
+    w.Speed(6.f);
+    Roll(w);
+    Require(w.Speed() == 9.f, "Fierce Deity didn't sprint");
+    w.m.words[Player + 0x1fc] = 4u << 24;
+
+    // Blocked states at the press never arm it.
+    for (U32 flag : {0x1u, 0x4u, 0x40u, 0x80u, 0x800u, 0x1000u, 0x2000u, 0x4000u, 0x8000u, 0x20000u,
+                     0x40000u, 0x80000u, 0x100000u, 0x200000u, 0x400000u, 0x800000u, 0x4000000u,
+                     0x8000000u, 0x10000000u, 0x20000000u}) {
+        state = {};
+        w.Speed(6.f);
+        w.m.words[Player + 0x11db0] = flag;
+        Roll(w);
+        w.m.words[Player + 0x11db0] = 0;
+        Run(w, 3);
+        Require(w.Speed() == 6.f, "a blocked state armed the sprint");
+    }
+    // Not on the ground, outside gameplay, a shuffle: no sprint.
+    state = {};
+    w.m.words[Player + 0x94] = 0;
+    Roll(w);
+    w.m.words[Player + 0x94] = 1;
+    Run(w, 3);
+    Require(w.Speed() == 6.f, "armed in the air");
     state = {};
     w.Speed(2.f);
-    Run(w, RollUpdates + 3);
+    Roll(w);
+    Run(w, 3);
     Require(w.Speed() == 2.f, "a shuffle turned into a sprint");
-    blocked([&] { w.m.words[Game + 0x13c] = 0x0302; }, [&] { w.m.words[Game + 0x13c] = 0x0402; },
-            "sprinted outside gameplay");
+    state = {};
+    w.Speed(6.f);
+    w.m.words[Game + 0x13c] = 0x0302;
+    Roll(w);
+    w.m.words[Game + 0x13c] = 0x0402;
+    Run(w, 3);
+    Require(w.Speed() == 6.f, "sprinted outside gameplay");
+    // Paused mid-sprint: nothing changes until the game runs again.
+    state = {};
+    Roll(w);
+    w.m.words[Game + 0xaac] = 1;
+    w.Speed(7.f);
+    Run(w, 3);
+    Require(w.Speed() == 7.f, "sprinted while paused");
+    w.m.words[Game + 0xaac] = 0;
+    Run(w, 1);
+    Require(w.Speed() == 9.f, "sprint lost across a pause");
     // L + A is Moon jump's chord when that cheat is on.
     state = {};
     w.Speed(6.f);
-    w.Buttons(Steering | ButtonL);
-    Run(w, RollUpdates + 3, true);
+    Roll(w, 12, RunHandler, true);
+    Run(w, 3, true);
     Require(w.Speed() == 6.f, "sprint fought Moon jump");
-    Run(w, RollUpdates + 3, false);
-    Require(w.Speed() == 9.f, "L blocked the sprint without Moon jump");
 
     // The slider: x1 is off, x2 doubles, anything else scales between.
     for (const auto& [factor, expected] : {std::pair{1.f, 6.f}, std::pair{2.f, 12.f}, std::pair{1.25f, 7.5f}}) {
         boost = factor;
         state = {};
         w.Speed(6.f);
-        w.Buttons(Steering);
-        Run(w, RollUpdates + 1);
+        Roll(w);
         Require(w.Speed() == expected, "sprint speed slider not applied");
     }
     boost = 1.5f;
     // Capped, whatever speed it starts from.
     state = {};
     w.Speed(19.f);
-    w.Buttons(Steering);
-    Run(w, RollUpdates + 1);
+    Roll(w);
     Require(w.Speed() == MaximumSpeed && MaximumSpeed == 24.f, "sprint not capped");
     enabled = false;
     state = {};
