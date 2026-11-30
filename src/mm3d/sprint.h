@@ -7,9 +7,11 @@
 // from it every update). His movement code then steers, slows and collides as usual, and
 // letting go of A hands the speed straight back to it.
 //
-// The speed it multiplies is learned, not guessed: the first steady updates of each hold
-// give Link's own pace for this form, stick tilt and ground. It is then kept fixed while A
-// stays held, so the boost can't compound, and learned again after he stops.
+// The speed it multiplies is learned, not guessed: the first steady updates of a hold give
+// Link's own pace for this form, stick tilt and ground. That pace is kept, across A releases
+// too, until he stops or has run unboosted long enough to be back at his own pace: learning
+// it again any sooner would measure the boost itself (a roll mid-sprint keeps most of the
+// speed), and each roll would multiply it again.
 // Offsets from Restoration's game/actor.h and game/player.h, bundled with DekUI.
 
 #include <algorithm>
@@ -48,17 +50,17 @@ constexpr float MaximumSpeed = 24.f;
 // ladders, shielding, riding, Zora fins, taking damage, in water, frozen world or Link.
 constexpr U32 BlockedStates = 0x3ffff8c5;
 
-enum class Phase : unsigned char { Learning, Boosting };
-constexpr float MovingSpeed = 0.5f;   // slower than this is standing still
-constexpr float SteadyChange = 0.05f; // per-update change that still counts as steady
-constexpr unsigned SteadyUpdates = 2; // steady this long: his own pace
-constexpr unsigned LearnUpdates = 10; // never steady (rough ground): take what he has then
+constexpr float MovingSpeed = 0.5f;    // slower than this is standing still
+constexpr float SteadyChange = 0.05f;  // per-update change that still counts as steady
+constexpr unsigned SteadyUpdates = 2;  // steady this long: his own pace
+constexpr unsigned LearnUpdates = 10;  // never steady (rough ground): take what he has then
+constexpr unsigned RelearnUpdates = 45; // 1.5 s moving without the boost: back to his own pace
 
 struct State {
-    Phase phase{};
     unsigned steady{}, learning{};
-    float previous{}; // his speed at the last update, held or not
-    float natural{};  // his own pace, learned at the start of the hold
+    unsigned unboosted{}; // moving updates without A since the pace was learned
+    float previous{};     // his speed at the last update, held or not
+    float natural{};      // his own pace; 0 until learned
 };
 inline State state; // CPU thread only
 
@@ -97,18 +99,29 @@ template <class M> void Update(M& m, bool moon_jump) {
     // On the ground, steering, actually moving, and nothing else going on.
     const bool moving = !(*flags & BlockedStates) && (*ground & 1) && (*buttons & CirclePad) &&
                         speed >= MovingSpeed;
-    if (!a || !moving) {
-        state.phase = Phase::Learning;
+    if (!moving) {
         state.steady = state.learning = 0;
+        if (speed < MovingSpeed) { // stopped: next time may be another tilt or form
+            state.natural = 0;
+            state.unboosted = 0;
+        }
+        return; // in the air, a blocked state or no steering: keep the pace for after
+    }
+    if (!a) {
+        state.steady = state.learning = 0;
+        if (state.natural > 0 && ++state.unboosted >= RelearnUpdates) {
+            state.natural = 0;
+            state.unboosted = 0;
+        }
         return;
     }
+    state.unboosted = 0;
 
-    if (state.phase == Phase::Learning) {
+    if (state.natural <= 0) {
         state.steady = std::fabs(speed - previous) <= SteadyChange ? state.steady + 1 : 0;
         ++state.learning;
         if (state.steady < SteadyUpdates && state.learning < LearnUpdates) return;
         state.natural = speed;
-        state.phase = Phase::Boosting;
     }
 
     const float factor = ClampBoost(boost.load());

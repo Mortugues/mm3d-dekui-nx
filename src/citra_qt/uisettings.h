@@ -90,7 +90,9 @@ struct Values {
     Settings::Setting<bool> show_advanced_frametime_info{
         false, Settings::Keys::show_advanced_frametime_info};
 
-    Settings::Setting<bool> confirm_before_closing{true, Settings::Keys::confirmClose};
+    // DekUI: closing the window (Alt+F4) quits without asking; the in-game Quit keeps its own
+    // confirmation. Off by default so existing configs, saved as "default", follow too.
+    Settings::Setting<bool> confirm_before_closing{false, Settings::Keys::confirmClose};
     Settings::Setting<bool> save_state_warning{true, Settings::Keys::saveStateWarning};
     Settings::Setting<bool> first_start{true, Settings::Keys::firstStart};
     Settings::Setting<bool> pause_when_in_background{false, Settings::Keys::pauseWhenInBackground};

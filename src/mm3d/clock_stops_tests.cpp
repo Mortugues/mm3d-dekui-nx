@@ -205,6 +205,37 @@ void SprintTests() {
     Step(w, 3.f);
     Require(Step(w, 3.f) == 4.5f, "pace not learned again after stopping");
 
+    // Rolling mid-sprint: A is let go and pressed again, and the roll keeps most of the
+    // boosted speed. The next hold must not measure that as his pace and multiply it again.
+    Require(HoldWhileRunning(w, 6.f) == 9.f, "sprint setup");
+    float rolled = 9.f;
+    for (int roll = 0; roll < 6; ++roll) {
+        w.Buttons(Steer); // A released for a moment
+        rolled = Step(w, rolled - 0.04f);
+        rolled = Step(w, rolled - 0.04f);
+        w.Buttons(Steering); // pressed again: the roll, decaying only slowly
+        for (int i = 0; i < 12; ++i) rolled = Step(w, rolled - 0.04f);
+        Require(rolled <= 9.f, "rolling mid-sprint raised the sprint speed");
+    }
+    Require(rolled == 9.f, "sprint speed not held through the rolls");
+    // Within 1.5 s of letting go, a new hold keeps the same pace, even at another speed now.
+    w.Buttons(Steer);
+    for (unsigned i = 0; i < RelearnUpdates - 1; ++i) Step(w, 4.f);
+    w.Buttons(Steering);
+    Require(Step(w, 4.f) == 9.f, "pace forgotten too soon after letting go");
+    // After 1.5 s running unboosted he's at his own pace again, and that's what's learned.
+    w.Buttons(Steer);
+    for (unsigned i = 0; i < RelearnUpdates; ++i) Step(w, 4.f);
+    w.Buttons(Steering);
+    Step(w, 4.f);
+    Step(w, 4.f);
+    Require(Step(w, 4.f) == 6.f, "pace not learned again after running unboosted");
+    // A jump keeps the pace; only stopping forgets it.
+    w.m.words[Player + 0x94] = 0;
+    Step(w, 3.f);
+    w.m.words[Player + 0x94] = 1;
+    Require(Step(w, 3.f) == 6.f, "pace forgotten in the air");
+
     // Blocked states: none of these are touched.
     for (U32 flag : {0x1u, 0x4u, 0x40u, 0x80u, 0x800u, 0x1000u, 0x2000u, 0x4000u, 0x8000u, 0x20000u,
                      0x40000u, 0x80000u, 0x100000u, 0x200000u, 0x400000u, 0x800000u, 0x4000000u,
