@@ -125,23 +125,22 @@ void ClockStopTests() {
 constexpr U32 Steer = 0x40000000;                       // circle pad up
 constexpr U32 Steering = MM3D::Sprint::ButtonA | Steer; // A held while steering
 
-// One game update: the game leaves Link at `speed` (its own pace, or what's left of the
-// boost after its slowing), then the hook runs. Returns what the hook left him at.
+// One game update: the game leaves Link at `speed`, then the hook runs. Returns what the
+// hook left him at.
 float Step(World& w, float speed, bool moon_jump = false) {
     w.Speed(speed);
     MM3D::Sprint::Update(w.m, moon_jump);
     return w.Speed();
 }
 
-// Running steadily at `pace`, then A held: two steady updates learn the pace, then boost.
-float HoldWhileRunning(World& w, float pace, bool moon_jump = false) {
-    MM3D::Sprint::state = {};
-    w.Buttons(Steer);
-    Step(w, pace);
-    Step(w, pace);
-    w.Buttons(Steering | (moon_jump ? MM3D::Sprint::ButtonL : 0));
-    Step(w, pace, moon_jump);
-    return Step(w, pace, moon_jump);
+// MM3D's per-form table: walk_speed x100 for each FormParamIndex.
+void FormTable(World& w, U32 index, U32 walk_speed) {
+    using namespace MM3D::Sprint;
+    const U32 at = FormParams + index * FormParamSize + WalkSpeedOffset; // upper half of a word
+    w.m.words[at & ~3u] = (walk_speed << 16) | 0x1234;
+}
+void Form(World& w, U32 index) { // Player::form_param_idx, byte 1 of +0x1f8
+    w.m.words[Player + 0x1f8] = 0xaa0000cc | (index << 8);
 }
 
 void SprintTests() {
@@ -152,129 +151,88 @@ void SprintTests() {
             "sprint speed clamp");
     boost = 1.5f; // the cases below were written at x1.5
     World w;
+    // FierceDeity, Human, Giant, Deku, Zora, ZoraDiving, Goron, Unknown.
+    const U32 walk[8] = {900, 600, 350, 500, 700, 800, 400, 600};
+    for (U32 i = 0; i < 8; ++i) FormTable(w, i, walk[i]);
+    Form(w, 1); // human
+    w.Buttons(Steering);
 
     enabled = false;
-    Require(HoldWhileRunning(w, 6.f) == 6.f, "sprint while off");
+    Require(Step(w, 5.f) == 5.f, "sprint while off");
     enabled = true;
 
-    // Holding A while running: his own pace, times the slider.
-    Require(HoldWhileRunning(w, 6.f) == 9.f, "holding A while running didn't sprint");
-    // The game slows him a little each update; the sprint holds him at the boosted pace.
+    // Holding A while moving: the form's top speed, times the slider, straight away.
+    Require(Step(w, 5.f) == 9.f, "holding A while running didn't sprint");
+    Require(Step(w, 1.f) == 9.f, "holding A while walking didn't sprint");
     Require(Step(w, 8.f) == 9.f, "sprint speed not held");
-    Require(Step(w, 10.f) == 10.f, "faster native speed (a slope) cut back");
-    Require(Step(w, 8.5f) == 9.f, "boost compounded or drifted");
-
-    // Holding A from a standstill: he speeds up, the pace is learned once it settles.
-    state = {};
-    w.Buttons(Steering);
-    Require(Step(w, 0.f) == 0.f, "boosted while standing still");
-    Require(Step(w, 1.5f) == 1.5f, "boosted while still speeding up");
-    Require(Step(w, 3.f) == 3.f, "boosted while still speeding up");
-    Require(Step(w, 4.5f) == 4.5f, "boosted while still speeding up");
-    Require(Step(w, 5.f) == 5.f, "boosted while still speeding up");
-    Require(Step(w, 5.f) == 5.f, "boosted before the pace was steady");
-    Require(Step(w, 5.f) == 7.5f, "no sprint once the pace settled");
-    // Walking slowly (half tilt) is sped up too.
-    Require(HoldWhileRunning(w, 2.f) == 3.f, "walking wasn't sped up");
-
-    // Every form: Goron, Zora, Deku and Fierce Deity alike.
-    for (U32 form : {0u, 1u, 2u, 3u}) {
-        w.m.words[Player + 0x1fc] = form << 24;
-        Require(HoldWhileRunning(w, 4.f) == 6.f, "a form wasn't sped up");
-    }
-    w.m.words[Player + 0x1fc] = 4u << 24;
-
-    // Never steady (rough ground): after a short wait it takes the speed he has.
-    state = {};
-    w.Buttons(Steering);
-    float bumpy = 0;
-    for (unsigned i = 0; i < LearnUpdates - 1; ++i) bumpy = Step(w, i % 2 ? 5.5f : 5.f);
-    Require(bumpy == 5.f, "boosted before the learning wait ran out");
-    Require(Step(w, 5.5f) == 5.5f * 1.5f, "never boosted on rough ground");
-
-    // Letting go of the stick or of A hands the speed back at once; holding on resumes.
-    Require(HoldWhileRunning(w, 6.f) == 9.f, "sprint setup");
-    w.Buttons(ButtonA);
-    Require(Step(w, 7.f) == 7.f, "sprint without steering");
-    w.Buttons(Steer);
-    Require(Step(w, 7.f) == 7.f, "sprint with A released");
-    // Stopping and starting again learns his pace afresh (a different stick tilt, say).
-    w.Buttons(Steering);
-    Require(Step(w, 0.f) == 0.f, "boosted standing still");
-    Step(w, 3.f);
-    Step(w, 3.f);
-    Require(Step(w, 3.f) == 4.5f, "pace not learned again after stopping");
-
-    // Rolling mid-sprint: A is let go and pressed again, and the roll keeps most of the
-    // boosted speed. The next hold must not measure that as his pace and multiply it again.
-    Require(HoldWhileRunning(w, 6.f) == 9.f, "sprint setup");
+    Require(Step(w, 10.f) == 10.f, "faster native speed (a slope, a roll) cut back");
+    // Rolling mid-sprint (A let go, pressed again, the roll keeping its speed) can't stack.
     float rolled = 9.f;
     for (int roll = 0; roll < 6; ++roll) {
-        w.Buttons(Steer); // A released for a moment
+        w.Buttons(Steer);
         rolled = Step(w, rolled - 0.04f);
-        rolled = Step(w, rolled - 0.04f);
-        w.Buttons(Steering); // pressed again: the roll, decaying only slowly
+        w.Buttons(Steering);
         for (int i = 0; i < 12; ++i) rolled = Step(w, rolled - 0.04f);
         Require(rolled <= 9.f, "rolling mid-sprint raised the sprint speed");
     }
     Require(rolled == 9.f, "sprint speed not held through the rolls");
-    // Within 1.5 s of letting go, a new hold keeps the same pace, even at another speed now.
+
+    // Every form, from its own top speed.
+    for (U32 index : {0u, 2u, 3u, 4u, 6u}) {
+        Form(w, index);
+        Require(Step(w, 1.f) == float(walk[index]) / 100.f * 1.5f, "a form's top speed not used");
+    }
+    Form(w, 9); // out of range wraps like the game's own lookup (index % 8)
+    Require(Step(w, 1.f) == 9.f, "form index not wrapped");
+    Form(w, 1);
+    // A table entry that isn't a plausible speed leaves him alone.
+    FormTable(w, 7, 0);
+    Form(w, 7);
+    Require(Step(w, 3.f) == 3.f, "sprinted from a zero top speed");
+    FormTable(w, 7, 50000);
+    Require(Step(w, 3.f) == 3.f, "sprinted from a nonsense top speed");
+    Form(w, 1);
+
+    // Letting go of A or the stick, or standing still: untouched.
     w.Buttons(Steer);
-    for (unsigned i = 0; i < RelearnUpdates - 1; ++i) Step(w, 4.f);
+    Require(Step(w, 5.f) == 5.f, "sprint with A released");
+    w.Buttons(ButtonA);
+    Require(Step(w, 5.f) == 5.f, "sprint without steering");
     w.Buttons(Steering);
-    Require(Step(w, 4.f) == 9.f, "pace forgotten too soon after letting go");
-    // After 1.5 s running unboosted he's at his own pace again, and that's what's learned.
-    w.Buttons(Steer);
-    for (unsigned i = 0; i < RelearnUpdates; ++i) Step(w, 4.f);
-    w.Buttons(Steering);
-    Step(w, 4.f);
-    Step(w, 4.f);
-    Require(Step(w, 4.f) == 6.f, "pace not learned again after running unboosted");
-    // A jump keeps the pace; only stopping forgets it.
-    w.m.words[Player + 0x94] = 0;
-    Step(w, 3.f);
-    w.m.words[Player + 0x94] = 1;
-    Require(Step(w, 3.f) == 6.f, "pace forgotten in the air");
+    Require(Step(w, 0.f) == 0.f, "sprint standing still");
 
     // Blocked states: none of these are touched.
     for (U32 flag : {0x1u, 0x4u, 0x40u, 0x80u, 0x800u, 0x1000u, 0x2000u, 0x4000u, 0x8000u, 0x20000u,
                      0x40000u, 0x80000u, 0x100000u, 0x200000u, 0x400000u, 0x800000u, 0x4000000u,
                      0x8000000u, 0x10000000u, 0x20000000u}) {
         w.m.words[Player + 0x11db0] = flag;
-        Require(HoldWhileRunning(w, 6.f) == 6.f, "sped up in a blocked state");
+        Require(Step(w, 5.f) == 5.f, "sped up in a blocked state");
     }
     w.m.words[Player + 0x11db0] = 0;
-    // A jump off a ledge pauses it; landing with A held carries on at the learned pace.
-    Require(HoldWhileRunning(w, 6.f) == 9.f, "sprint setup");
     w.m.words[Player + 0x94] = 0;
-    Require(Step(w, 7.f) == 7.f, "sped up in the air");
+    Require(Step(w, 5.f) == 5.f, "sped up in the air");
     w.m.words[Player + 0x94] = 1;
-    Step(w, 6.f);
-    Step(w, 6.f);
-    Require(Step(w, 6.f) == 9.f, "sprint lost after landing");
-    // Paused: nothing changes until the game runs again.
-    Require(HoldWhileRunning(w, 6.f) == 9.f, "sprint setup");
     w.m.words[Game + 0xaac] = 1;
-    Require(Step(w, 7.f) == 7.f, "sped up while paused");
+    Require(Step(w, 5.f) == 5.f, "sped up while paused");
     w.m.words[Game + 0xaac] = 0;
-    Require(Step(w, 7.f) == 9.f, "sprint lost across a pause");
-    // Outside gameplay.
     w.m.words[Game + 0x13c] = 0x0302;
-    Require(HoldWhileRunning(w, 6.f) == 6.f, "sped up outside gameplay");
+    Require(Step(w, 5.f) == 5.f, "sped up outside gameplay");
     w.m.words[Game + 0x13c] = 0x0402;
     // L + A is Moon jump's chord when that cheat is on; without it, L doesn't matter.
-    Require(HoldWhileRunning(w, 6.f, true) == 6.f, "sprint fought Moon jump");
-    Require(HoldWhileRunning(w, 6.f, false) == 9.f, "sprint didn't start");
+    w.Buttons(Steering | ButtonL);
+    Require(Step(w, 5.f, true) == 5.f, "sprint fought Moon jump");
+    Require(Step(w, 5.f, false) == 9.f, "L blocked the sprint without Moon jump");
+    w.Buttons(Steering);
 
     // The slider: x1 is off, x2 doubles, anything else scales between.
-    for (const auto& [factor, expected] : {std::pair{1.f, 6.f}, std::pair{2.f, 12.f}, std::pair{1.25f, 7.5f}}) {
+    for (const auto& [factor, expected] : {std::pair{1.f, 5.f}, std::pair{2.f, 12.f}, std::pair{1.25f, 7.5f}}) {
         boost = factor;
-        Require(HoldWhileRunning(w, 6.f) == expected, "sprint speed slider not applied");
+        Require(Step(w, 5.f) == expected, "sprint speed slider not applied");
     }
     boost = 2.f;
-    Require(HoldWhileRunning(w, 15.f) == MaximumSpeed && MaximumSpeed == 24.f, "sprint not capped");
+    FormTable(w, 1, 1500);
+    Require(Step(w, 5.f) == MaximumSpeed && MaximumSpeed == 24.f, "sprint not capped");
     enabled = false;
-    state = {};
     boost = DefaultBoost;
 }
 } // namespace
@@ -282,7 +240,7 @@ void SprintTests() {
 int main() try {
     ClockStopTests();
     SprintTests();
-    std::cout << "PASS clock stops and sprint: scenes, stillness, publishing, pace learning, steering, "
+    std::cout << "PASS clock stops and sprint: scenes, stillness, publishing, form top speeds, steering, "
                  "forms, states, Moon jump, cap\n";
 } catch (const std::exception& e) {
     std::cerr << "FAIL clock stops and sprint: " << e.what() << '\n';

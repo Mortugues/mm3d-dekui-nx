@@ -1089,14 +1089,14 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
                 Sprint::enabled.store(state.settings.sprint_hold_a);
                 state.status=state.settings.Save(state.directory+"presentation.json")?"QOL setting saved":"QOL save FAILED";
             }
-            hover_help("Hold A while moving to go faster, in any form, walking or running. Works on the ground while steering; swimming, riding, climbing, Z-targeting and jumps are left alone. Let go of A to slow down. Experimental: turn it off if movement feels wrong.");
+            hover_help("Hold A while moving to run faster than your form's top speed, in any form. Works on the ground while steering; swimming, riding, climbing, Z-targeting and jumps are left alone. Let go of A to slow down. Experimental: turn it off if movement feels wrong.");
             ImGui::BeginDisabled(!state.settings.sprint_hold_a);
             if(ImGui::SliderFloat("Sprint speed",&state.settings.sprint_multiplier,Sprint::MinimumBoost,Sprint::MaximumBoost,"x%.2f",ImGuiSliderFlags_AlwaysClamp)) {
                 state.settings.sprint_multiplier=Sprint::ClampBoost(state.settings.sprint_multiplier);
                 Sprint::boost.store(state.settings.sprint_multiplier);
                 state.status=state.settings.Save(state.directory+"presentation.json")?"QOL setting saved":"QOL save FAILED";
             }
-            help_text("How much faster than Link's own pace for that form and stick tilt. x1 turns it off; the game's own slowing keeps the felt difference a little below the number.");
+            help_text("How much faster than the top speed of Link's current form. x1 turns it off; the game's own slowing keeps the felt difference a little below the number.");
             ImGui::EndDisabled();
         };
         const auto difficulty_controls=[&]() {
