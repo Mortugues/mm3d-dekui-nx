@@ -153,6 +153,7 @@ void ApplyPresentationSettings(const Settings& settings) {
     ClockStops::only_while_moving.store(settings.time_only_while_moving);
     ClockStops::in_dungeons.store(settings.stop_time_in_dungeons);
     Sprint::enabled.store(settings.sprint_after_roll);
+    Sprint::boost.store(Sprint::ClampBoost(settings.sprint_multiplier));
     InventoryMenu::Apply(settings.inventory_menu);
     NativeNotebook::Apply(settings.notebook_live);
     NativeFileSelect::Apply(settings.file_select);
@@ -1089,6 +1090,14 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
                 state.status=state.settings.Save(state.directory+"presentation.json")?"QOL setting saved":"QOL save FAILED";
             }
             hover_help("Keep holding A after rolling to keep running faster, as in the Ocarina of Time remake. Human and Fierce Deity Link, on the ground, while steering. Let go of A to slow down. Experimental: turn it off if movement feels wrong.");
+            ImGui::BeginDisabled(!state.settings.sprint_after_roll);
+            if(ImGui::SliderFloat("Sprint speed",&state.settings.sprint_multiplier,Sprint::MinimumBoost,Sprint::MaximumBoost,"x%.2f",ImGuiSliderFlags_AlwaysClamp)) {
+                state.settings.sprint_multiplier=Sprint::ClampBoost(state.settings.sprint_multiplier);
+                Sprint::boost.store(state.settings.sprint_multiplier);
+                state.status=state.settings.Save(state.directory+"presentation.json")?"QOL setting saved":"QOL save FAILED";
+            }
+            help_text("How much faster than his normal run. x1 turns the sprint off; the game's own slowing keeps the felt difference a little below the number.");
+            ImGui::EndDisabled();
         };
         const auto difficulty_controls=[&]() {
             int multiplier=state.settings.damage_multiplier;

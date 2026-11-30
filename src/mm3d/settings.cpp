@@ -9,6 +9,7 @@
 #include <QSaveFile>
 #include "mm3d/settings.h"
 #include "mm3d/actor_draw_distance.h"
+#include "mm3d/sprint.h"
 namespace MM3D {
 bool Settings::Load(const QString& path) {
     QFile file(path);
@@ -360,6 +361,7 @@ bool Settings::Load(const QString& path) {
     time_only_while_moving=object.value("time_only_while_moving").toBool(false);
     stop_time_in_dungeons=object.value("stop_time_in_dungeons").toBool(false);
     sprint_after_roll=object.value("sprint_after_roll").toBool(false);
+    sprint_multiplier=Sprint::ClampBoost(float(object.value("sprint_multiplier").toDouble(Sprint::DefaultBoost)));
     prop_draw_distance=ActorDrawDistance::Clamp(float(object.value("prop_draw_distance").toDouble(1.)));
     actor_draw_distance=ActorDrawDistance::Clamp(float(object.value("actor_draw_distance").toDouble(1.)));
     weaker_enhanced_defense=object.value("weaker_enhanced_defense").toBool(false);
@@ -467,7 +469,7 @@ bool Settings::Save(const QString& path) const {
     if (save_blocked) return false;
     QSaveFile file(path); // atomic replacement; no direct-write fallback
     if (!file.open(QIODevice::WriteOnly)) return false;
-    QJsonObject object{{"version", 1}, {"accurate_hle_audio",hle_audio_accuracy==2}, {"hle_audio_accuracy",hle_audio_accuracy}, {"hle_audio_mode_version",1}, {"damage_multiplier",damage_multiplier}, {"disable_heart_drops",disable_heart_drops}, {"disable_rupee_drops",disable_rupee_drops}, {"disable_fairy_drops",disable_fairy_drops}, {"disable_magic_drops",disable_magic_drops}, {"disable_ammo_pickups",disable_ammo_pickups}, {"lose_rupees_on_death",lose_rupees_on_death}, {"world_ends_on_death",world_ends_on_death}, {"advance_six_hours_on_death",advance_six_hours_on_death}, {"fast_time",fast_time}, {"time_only_while_moving",time_only_while_moving}, {"stop_time_in_dungeons",stop_time_in_dungeons}, {"sprint_after_roll",sprint_after_roll}, {"double_prices",double_prices}, {"price_multiplier",price_multiplier}, {"inventory_panel_x",inventory_menu.x}, {"inventory_panel_y",inventory_menu.y}, {"inventory_panel_scale",inventory_menu.scale}, {"dialogue_scale",dialogue_scale}, {"dialogue_y",dialogue_y}, {"dialogue_background_width",dialogue_background_width}, {"dialogue_indicator_x",dialogue_indicator_x}, {"dialogue_indicator_y",dialogue_indicator_y}, {"indicator", indicator}, {"show_performance", show_performance}, {"show_startup_settings_hint", show_startup_settings_hint},
+    QJsonObject object{{"version", 1}, {"accurate_hle_audio",hle_audio_accuracy==2}, {"hle_audio_accuracy",hle_audio_accuracy}, {"hle_audio_mode_version",1}, {"damage_multiplier",damage_multiplier}, {"disable_heart_drops",disable_heart_drops}, {"disable_rupee_drops",disable_rupee_drops}, {"disable_fairy_drops",disable_fairy_drops}, {"disable_magic_drops",disable_magic_drops}, {"disable_ammo_pickups",disable_ammo_pickups}, {"lose_rupees_on_death",lose_rupees_on_death}, {"world_ends_on_death",world_ends_on_death}, {"advance_six_hours_on_death",advance_six_hours_on_death}, {"fast_time",fast_time}, {"time_only_while_moving",time_only_while_moving}, {"stop_time_in_dungeons",stop_time_in_dungeons}, {"sprint_after_roll",sprint_after_roll}, {"sprint_multiplier",sprint_multiplier}, {"double_prices",double_prices}, {"price_multiplier",price_multiplier}, {"inventory_panel_x",inventory_menu.x}, {"inventory_panel_y",inventory_menu.y}, {"inventory_panel_scale",inventory_menu.scale}, {"dialogue_scale",dialogue_scale}, {"dialogue_y",dialogue_y}, {"dialogue_background_width",dialogue_background_width}, {"dialogue_indicator_x",dialogue_indicator_x}, {"dialogue_indicator_y",dialogue_indicator_y}, {"indicator", indicator}, {"show_performance", show_performance}, {"show_startup_settings_hint", show_startup_settings_hint},
         {"scale", scale}, {"opacity", opacity}, {"x", x}, {"y", y},
         {"single_screen_text", single_screen_text}, {"stick_click_controls", stick_click_controls}, {"fix_bloom", fix_bloom}, {"disable_fog", disable_fog},
         {"hd_pictograph_photos", hd_pictograph_photos},

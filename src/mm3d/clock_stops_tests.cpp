@@ -4,6 +4,8 @@
 
 #include <bit>
 #include <iostream>
+#include <limits>
+#include <utility>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -127,6 +129,11 @@ void Run(World& w, unsigned updates, bool moon_jump = false) {
 void SprintTests() {
     using namespace MM3D::Sprint;
     constexpr U32 Steering = ButtonA | 0x40000000; // A + circle pad up
+    Require(boost.load() == DefaultBoost && DefaultBoost == 1.25f, "sprint speed default");
+    Require(ClampBoost(5.f) == 2.f && ClampBoost(0.5f) == 1.f && ClampBoost(1.6f) == 1.6f &&
+                ClampBoost(std::numeric_limits<float>::quiet_NaN()) == DefaultBoost,
+            "sprint speed clamp");
+    boost = 1.5f; // the cases below were written at x1.5
     World w;
     state = {};
     enabled = false;
@@ -206,14 +213,25 @@ void SprintTests() {
     Run(w, RollUpdates + 3, false);
     Require(w.Speed() == 9.f, "L blocked the sprint without Moon jump");
 
+    // The slider: x1 is off, x2 doubles, anything else scales between.
+    for (const auto& [factor, expected] : {std::pair{1.f, 6.f}, std::pair{2.f, 12.f}, std::pair{1.25f, 7.5f}}) {
+        boost = factor;
+        state = {};
+        w.Speed(6.f);
+        w.Buttons(Steering);
+        Run(w, RollUpdates + 1);
+        Require(w.Speed() == expected, "sprint speed slider not applied");
+    }
+    boost = 1.5f;
     // Capped, whatever speed it starts from.
     state = {};
     w.Speed(19.f);
     w.Buttons(Steering);
     Run(w, RollUpdates + 1);
-    Require(w.Speed() == 20.f, "sprint not capped");
+    Require(w.Speed() == MaximumSpeed && MaximumSpeed == 24.f, "sprint not capped");
     enabled = false;
     state = {};
+    boost = DefaultBoost;
 }
 } // namespace
 

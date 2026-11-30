@@ -8,6 +8,7 @@
 // target and collides as usual, and letting go of A hands the speed straight back to it.
 // Offsets from Restoration's game/actor.h and game/player.h, bundled with DekUI.
 
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <cmath>
@@ -19,6 +20,12 @@ namespace MM3D::Sprint {
 using U32 = std::uint32_t;
 
 inline std::atomic_bool enabled{false};
+// How much faster than his speed at the start of the sprint (the QOL slider, x1 to x2).
+constexpr float MinimumBoost = 1.f, MaximumBoost = 2.f, DefaultBoost = 1.25f;
+inline std::atomic<float> boost{DefaultBoost};
+inline float ClampBoost(float value) {
+    return std::isfinite(value) ? std::clamp(value, MinimumBoost, MaximumBoost) : DefaultBoost;
+}
 
 constexpr U32 Buttons = 0x72a008; // held game buttons, as Moon jump reads them
 constexpr U32 ButtonA = 0x1, ButtonL = 0x200;
@@ -33,7 +40,8 @@ constexpr U32 SpeedOffset = 0x11e30;  // Player::lin_vel
 // A roll plays out in about half a second; A still held after that means "sprint".
 constexpr unsigned RollUpdates = 15;
 constexpr float MinimumSpeed = 4.f; // actually running, not shuffling
-constexpr float Boost = 1.5f, MaximumSpeed = 20.f;
+// A 12-unit run doubled; well past this, thin walls stop being reliably solid.
+constexpr float MaximumSpeed = 24.f;
 // Player::flags1 states where Link's speed isn't his own to change (Restoration's names,
 // matching the decomp's PLAYER_STATE1, a superset of Moon jump's): locked, ledges, talking,
 // dead, carrying, charging a spin, Z-targeting, in the air or falling, first person,
@@ -93,7 +101,9 @@ template <class M> void Update(M& m, bool moon_jump) {
     }
     // Fixed from the start of the sprint, so the boost can't compound frame after frame.
     if (state.base == 0) state.base = speed;
-    const float sprint = std::fmin(state.base * Boost, MaximumSpeed);
+    const float factor = ClampBoost(boost.load());
+    if (factor <= MinimumBoost) return; // x1: no sprint
+    const float sprint = std::fmin(state.base * factor, MaximumSpeed);
     if (speed < sprint) m.Write(*player + SpeedOffset, std::bit_cast<U32>(sprint));
 }
 

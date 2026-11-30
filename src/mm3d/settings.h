@@ -65,6 +65,7 @@ struct Settings {
     bool time_only_while_moving = false; // QOL: the clock stops while Link stands still
     bool stop_time_in_dungeons = false;  // QOL: the clock stops in dungeons and mini-dungeons
     bool sprint_after_roll = false;      // QOL (experimental): hold A after a roll to sprint
+    float sprint_multiplier = 1.25f;     // x1 to x2 of his speed when the sprint begins
     bool double_prices = false;
     int price_multiplier = 2;
     int hle_audio_accuracy = 1; // 1: Balanced, 2: Accurate HLE. All pre-migration preferences become 1.
